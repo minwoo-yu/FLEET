@@ -1,0 +1,16 @@
+# Build & Compilation outputs
+build/
+*.egg-info/
+*.so
+*.o
+*.pyd
+
+# Python cache & Jupyter
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+
+# IDE / Editor settings
+.clangd
+.vscode/
+.idea/

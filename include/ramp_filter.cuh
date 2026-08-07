@@ -1,0 +1,37 @@
+////////////////////////////////////////////////////////////////////////////////
+// Copyright 2022-2023 Lawrence Livermore National Security, LLC and other
+// LEAP project developers. See the LICENSE file for details.
+// SPDX-License-Identifier: MIT
+//
+// LivermorE AI Projector for Computed Tomography (LEAP)
+// -----------------------------------------------------------------------------
+// Modified by Faster LivermorE Engine for computed Tomography (FLEET) Project
+// Yonsei University, Seoul, Republic of Korea
+// Contributed by Minwoo Yu (2026)
+//
+// cuda header for GPU-based ramp and Hilbert filters
+////////////////////////////////////////////////////////////////////////////////
+#ifndef __RAMP_FILTER_H
+#define __RAMP_FILTER_H
+
+#include "fleet_defines.h"
+#include "parameters.h"
+
+/**
+ * This header and associated source file provide CUDA-based implementations of functions to apply
+ * Hilbert and ramp filters to the projection data and 2D ramp filter applied to the z-slices of a volume.
+ */
+
+#ifdef __INCLUDE_CUFFT
+#include <cufft.h>
+cufftComplex* HilbertTransformFrequencyResponse(int N, parameters* params, float scalar = 1.0, float sampleShift = 0.0);
+float* rampFilterFrequencyResponseMagnitude(int N, parameters* params);
+#endif
+
+float* rampImpulseResponse_modified(int N, parameters* params);
+
+bool conv1D(float*& g, parameters* params, float scalar = 1.0, int which = 0, float sampleShift = 0.0);
+bool Hilbert1D(float*& g, parameters* params, float scalar = 1.0, float sampleShift = 0.0);
+bool rampFilter1D(float*& g, parameters* params, float scalar = 1.0);
+
+#endif
