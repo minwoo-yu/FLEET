@@ -8,7 +8,7 @@ This was modified based on the [LivermorE AI Projector for Computed Tomography (
 - **Modular Components**:
   - `fleet.fbp`: Complete Filtered Backprojection pipeline.
   - `fleet.filtering`: Projections filtering only (e.g., Ramp filter).
-  - `fleet.backproj`: Voxel-driven backprojection only.
+  - `fleet.backproj`: Backprojection operation
 - **Geometric Flexibility**: Supports various CT geometries including Parallel, Fan, and Cone beam.
 
 ## Prerequisites
