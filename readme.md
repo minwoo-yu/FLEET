@@ -82,6 +82,12 @@ In FLEET, “SF” is based on [3D Forward and Back-Projection for X-Ray CT Usin
 If there is a significant difference between the voxel size and the detector size, using "SF" mode is not recommended.
 Also, "SF" mode may not be identical to LEAP as it has logic slightly different from LEAP's.
 
+## Benchmark Performance
+
+FLEET provides substantial throughput improvements over LEAP on NVIDIA GPUs for both 3D Conebeam CT (CBCT) and 2D Fanbeam CT (FBCT) FBP reconstruction.
+
+![Benchmark Results](benchmark_results.png)
+
 ## License
 
 This project is licensed under the MIT License - see the LICENSE file for details.
