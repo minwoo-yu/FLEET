@@ -84,7 +84,7 @@ Also, "SF" mode may not be identical to LEAP as it has logic slightly different 
 
 ## Benchmark Performance
 
-FLEET provides substantial throughput improvements over LEAP on NVIDIA GPUs for both 3D Conebeam CT (CBCT) and 2D Fanbeam CT (FBCT) FBP reconstruction.
+FLEET provides substantial throughput improvements over LEAP on NVIDIA GPUs (tested on the RTX A6000).
 
 ![Benchmark Results](benchmark_results.png)
 
