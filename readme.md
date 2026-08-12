@@ -91,3 +91,16 @@ FLEET provides substantial throughput improvements over LEAP on NVIDIA GPUs (tes
 ## License
 
 This project is licensed under the MIT License - see the LICENSE file for details.
+
+Please cite this when you use this package:
+```bibtex
+@misc{yu2026encoreefficientnoisecontextaware,
+      title={ENCORE: Efficient Noise Context-Aware Representation for Low-Dose CT Denoising}, 
+      author={Minwoo Yu and N. Robert Bennett and Jongduk Baek and Adam S. Wang},
+      year={2026},
+      eprint={2608.10343},
+      archivePrefix={arXiv},
+      primaryClass={cs.CV},
+      url={https://arxiv.org/abs/2608.10343}, 
+}
+```
