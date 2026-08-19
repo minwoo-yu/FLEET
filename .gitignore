@@ -1,0 +1,8 @@
+# Build artifacts
+build/
+*.egg-info/
+*.so
+*.o
+*.pyc
+__pycache__/
+.ipynb_checkpoints/

@@ -1,0 +1,7 @@
+-std=c++17
+-xcuda
+-Iinclude
+-I/root/code/3D/FLEET/include
+-I/opt/conda/lib/python3.11/site-packages/torch/include
+-I/opt/conda/lib/python3.11/site-packages/torch/include/torch/csrc/api/include
+-I/opt/conda/include/python3.11

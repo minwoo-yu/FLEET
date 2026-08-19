@@ -1,0 +1,51 @@
+////////////////////////////////////////////////////////////////////////////////
+// Copyright 2022-2023 Lawrence Livermore National Security, LLC and other
+// LEAP project developers. See the LICENSE file for details.
+// SPDX-License-Identifier: MIT
+//
+// LivermorE AI Projector for Computed Tomography (LEAP)
+// -----------------------------------------------------------------------------
+// Modified by Faster LivermorE Engine for computed Tomography (FLEET) Project
+// Contributed by Minwoo Yu (2026)
+//
+// Filtering class implementation for standalone GPU library
+////////////////////////////////////////////////////////////////////////////////
+#include <pybind11/stl.h>
+#include <torch/extension.h>
+
+#include <tuple>
+
+#include "../include/filtered_backprojection.h"
+#include "../include/parameters.h"
+
+#define CHECK_CUDA(x) TORCH_CHECK(x.device().is_cuda(), #x " must be a CUDA tensor")
+#define CHECK_CONTIGUOUS(x) TORCH_CHECK(x.is_contiguous(), #x " must be contiguous")
+#define CHECK_INPUT(x) \
+    CHECK_CUDA(x);     \
+    CHECK_CONTIGUOUS(x)
+
+torch::Tensor filtering_backend(torch::Tensor projection, torch::Tensor phis, parameters* params) {
+    CHECK_INPUT(projection);
+    CHECK_INPUT(phis);
+
+    params->phis = phis.data_ptr<float>();
+
+    filteredBackprojection fbp;
+    if (fbp.filterProjections(projection.data_ptr<float>(), NULL, params) == false)
+        printf("Error: filterProjections failed\n");
+
+    // Safety: ensure parameters object doesn't try to free external pointers
+    params->phis = NULL;
+
+    return projection;
+}
+
+torch::Tensor filtering(torch::Tensor projection, torch::Tensor phis, std::tuple<int, int, int> proj_shape,
+                        std::tuple<float, float> detector_size, std::tuple<int, int, int> vol_shape,
+                        std::tuple<float, float> voxel_size, std::tuple<float, float> center,
+                        std::tuple<float, float> geometry_dist, std::tuple<float, float, float> offset, int geometry,
+                        int detectorType) {
+    parameters params = unpack_parameters(phis, proj_shape, detector_size, vol_shape, voxel_size, center,
+                                          geometry_dist, offset, geometry, detectorType);
+    return filtering_backend(projection, phis, &params);
+}
