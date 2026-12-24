@@ -15,20 +15,19 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#include "../include/backprojectors_SF.cuh"
-#include "../include/backprojectors_VD.cuh"
+#include "../include/operators.cuh"
 
 projectors::projectors() {}
 projectors::~projectors() {}
 
-// Forward projection : TBD
-
-bool projectors::backproject(float* g, float* f, parameters* params) {
+bool projectors::project(float* g, float* f, parameters* params) {
     if (params == NULL || params->allDefined() == false || g == NULL || f == NULL) return false;
-    if (params->engineType == parameters::VD)
-        return backproject_VD(g, f, params);
-    else
-        return backproject_SF(g, f, params);
+    return project_operator(g, f, params);
+}
+
+bool projectors::backproject(float* g, float* f, parameters* params, bool doWeight) {
+    if (params == NULL || params->allDefined() == false || g == NULL || f == NULL) return false;
+    return backproject_operator(g, f, params, doWeight);
 }
 
 bool projectors::weightedBackproject(float* g, float* f, parameters* params) {
@@ -36,7 +35,7 @@ bool projectors::weightedBackproject(float* g, float* f, parameters* params) {
     bool doExtrapolation_save = params->doExtrapolation;
     params->doExtrapolation = true;
 
-    bool retVal = backproject(g, f, params);
+    bool retVal = backproject(g, f, params, true);
 
     params->doExtrapolation = doExtrapolation_save;
     return retVal;

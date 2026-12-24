@@ -32,4 +32,3 @@ int optimalFFTsize(int N) {
     }
     return minValue;
 }
-

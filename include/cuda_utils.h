@@ -28,17 +28,8 @@ extern dim3 setGridSize(int3 N, dim3 dimBlock);
 extern dim3 setBlockSize(int4 N);
 extern dim3 setGridSize(int4 N, dim3 dimBlock);
 
-extern cudaArray* loadTexture(cudaTextureObject_t& tex_object, float* dev_data, const int4 N_txt,
-                              bool useExtrapolation = true, bool useLinearInterpolation = true);
-extern cudaArray* loadTexture(cudaTextureObject_t& tex_object, float* dev_data, const int3 N_txt,
-                              bool useExtrapolation = true, bool useLinearInterpolation = true);
-extern cudaArray* loadTexture1D(cudaTextureObject_t& tex_object, float* data, const int N_txt,
-                                bool useExtrapolation = true, bool useLinearInterpolation = true);
-
 bool setProjectionParams(parameters*, int4&, float4&, float4&, bool doNormalize = false);
 bool setVolumeParams(parameters*, int4&, float4&, float4&);
-
-extern cudaError_t equal(float* dev_lhs, const float* dev_rhs, const int3 N, int whichGPU = 0);
 
 struct TextureCacheEntry {
     cudaArray* d_array = nullptr;
@@ -47,6 +38,7 @@ struct TextureCacheEntry {
     bool useExtrapolation = false;
 
     void clear() {
+        if (d_tex || d_array) cudaStreamSynchronize(0);
         if (d_tex) cudaDestroyTextureObject(d_tex);
         if (d_array) cudaFreeArray(d_array);
         d_tex = 0;
@@ -54,7 +46,7 @@ struct TextureCacheEntry {
     }
 };
 
-cudaArray* backproj_texture_chunk(const int4& N_g_chunk, bool doExtrapolation,
-                                               cudaTextureObject_t& d_data_txt);
+cudaArray* backproj_texture_chunk(const int4& N_g_chunk, bool doExtrapolation, cudaTextureObject_t& d_data_txt);
+cudaArray* proj_texture_volume(const int4& N_f, bool isLayered, cudaTextureObject_t& d_data_txt);
 
 #endif

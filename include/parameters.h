@@ -16,7 +16,7 @@
 
 #include "fleet_defines.h"
 
-/**
+/*
  *  parameters class
  * This class tracks all the LEAP parameters including: the CT geometry parameters, CT volume parameters.
  */
@@ -59,6 +59,7 @@ class parameters {
     int numCols, numRows, numAngles;
     float centerCol, centerRow;
     float* phis;
+    uint64 phis_version;
     float phi_start, phi_end;
     float tau;  //, tiltAngle;
     float helicalPitch;
@@ -100,16 +101,12 @@ class parameters {
 #if !defined(__CUDACC__) && defined(TORCH_CHECK)
 #include <tuple>
 
-inline parameters unpack_parameters(
-    const torch::Tensor& phis,
-    const std::tuple<int, int, int>& proj_shape,
-    const std::tuple<float, float>& detector_size,
-    const std::tuple<int, int, int>& vol_shape,
-    const std::tuple<float, float>& voxel_size,
-    const std::tuple<float, float>& center,
-    const std::tuple<float, float>& geometry_dist,
-    const std::tuple<float, float, float>& offset,
-    int geometry, int detectorType) {
+inline parameters unpack_parameters(const torch::Tensor& phis, const std::tuple<int, int, int>& proj_shape,
+                                    const std::tuple<float, float>& detector_size,
+                                    const std::tuple<int, int, int>& vol_shape,
+                                    const std::tuple<float, float>& voxel_size, const std::tuple<float, float>& center,
+                                    const std::tuple<float, float>& geometry_dist,
+                                    const std::tuple<float, float, float>& offset, int geometry, int detectorType) {
     parameters params;
     auto [numAngles, numRows, numCols] = proj_shape;
     auto [pixelHeight, pixelWidth] = detector_size;

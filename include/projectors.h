@@ -25,7 +25,8 @@ class projectors {
     projectors();
     ~projectors();
 
-    bool backproject(float* g, float* f, parameters* params);
+    bool project(float* g, float* f, parameters* params);
+    bool backproject(float* g, float* f, parameters* params, bool doWeight = false);
     bool weightedBackproject(float* g, float* f, parameters* params);
 };
 

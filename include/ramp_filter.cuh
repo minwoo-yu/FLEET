@@ -14,6 +14,7 @@
 #define __RAMP_FILTER_H
 
 #include <vector>
+
 #include "fleet_defines.h"
 #include "parameters.h"
 
@@ -33,5 +34,9 @@ std::vector<float> rampImpulseResponse_modified(int N, parameters* params);
 bool conv1D(float*& g, parameters* params, float scalar = 1.0, int which = 0, float sampleShift = 0.0);
 bool Hilbert1D(float*& g, parameters* params, float scalar = 1.0, float sampleShift = 0.0);
 bool rampFilter1D(float*& g, parameters* params, float scalar = 1.0);
+
+int zeroPadForOffsetScanCols(parameters* params, bool& padOnLeft);
+float* zeroPadForOffsetScan_GPU(const float* g, parameters* params, int& N_add, bool& padOnLeft);
+void freeOffsetScanPad(float* g_pad);
 
 #endif

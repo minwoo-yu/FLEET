@@ -57,4 +57,3 @@ struct FastDivmod {
 int optimalFFTsize(int N);
 
 #endif
-

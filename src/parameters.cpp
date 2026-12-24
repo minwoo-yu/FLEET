@@ -17,6 +17,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include <algorithm>
+
 using namespace std;
 
 parameters::parameters() {
@@ -66,6 +68,7 @@ void parameters::initialize() {
     offsetX = 0.0;
     phi_start = 0.0;
     phi_end = 0.0;
+    phis_version = 0;
 }
 
 parameters::parameters(const parameters& other) {
@@ -122,6 +125,7 @@ void parameters::assign(const parameters& other) {
     this->phi_start = other.phi_start;
     this->phi_end = other.phi_end;
     this->phis = other.phis;
+    this->phis_version = other.phis_version;
     this->normalizeConeAndFanCoordinateFunctions = other.normalizeConeAndFanCoordinateFunctions;
 }
 
@@ -140,7 +144,8 @@ float parameters::rFOV() {
         else
             return rFOVspecified;
     } else if (geometry == PARALLEL) {
-        return float(min(fabs(col(0)), fabs(col(numCols - 1))));
+        const float c0 = fabsf(col(0)), c1 = fabsf(col(numCols - 1));
+        return offsetScan ? max(c0, c1) : min(c0, c1);
     } else if (geometry == FAN || geometry == CONE) {
         float alpha_right = col(0);
         float alpha_left = col(numCols - 1);
@@ -149,12 +154,10 @@ float parameters::rFOV() {
             alpha_left = atanf(alpha_left / sdd);
         }
 
-        if (offsetScan)
-            return sod *
-                   sin(max(fabs(alpha_right - float(atanf(tau / sod))), fabs(alpha_left - float(atanf(tau / sod)))));
-        else
-            return sod *
-                   sin(min(fabs(alpha_right - float(atanf(tau / sod))), fabs(alpha_left - float(atanf(tau / sod)))));
+        const float gamma = atanf(tau / sod);
+        const float a0 = fabsf(alpha_right - gamma);
+        const float a1 = fabsf(alpha_left - gamma);
+        return sod * sinf(offsetScan ? max(a0, a1) : min(a0, a1));
     } else
         return float(1.0e16);
 }
@@ -164,18 +167,9 @@ float parameters::furthestFromCenter() {
     float x_max = (numX - 1) * voxelWidth + x_0();
     float y_max = (numY - 1) * voxelWidth + y_0();
 
-    //*
-    float temp;
-    float retVal = x_0() * x_0() + y_0() * y_0();
-    temp = x_max * x_max + y_0() * y_0();
-    if (temp > retVal) retVal = temp;
-    temp = y_max * y_max + x_0() * x_0();
-    if (temp > retVal) retVal = temp;
-    temp = x_max * x_max + y_max * y_max;
-    if (temp > retVal) retVal = temp;
-
-    return sqrtf(retVal);
-    //*/
+    const float x0_sq = x_0() * x_0(), xmax_sq = x_max * x_max;
+    const float y0_sq = y_0() * y_0(), ymax_sq = y_max * y_max;
+    return sqrtf(max({x0_sq + y0_sq, xmax_sq + y0_sq, x0_sq + ymax_sq, xmax_sq + ymax_sq}));
 }
 
 bool parameters::allDefined(bool doPrint) { return geometryDefined(doPrint) & volumeDefined(doPrint); }
@@ -200,11 +194,6 @@ bool parameters::geometryDefined(bool doPrint) {
             return false;
         }
     }
-    if (detectorType == CURVED && geometry != CONE) {
-        if (doPrint) printf("Error: curved detector only defined for cone-beam geometries\n");
-        return false;
-    }
-
     return true;
 }
 
@@ -291,7 +280,7 @@ float parameters::v_0() { return -(centerRow + rowShiftFromFilter) * pixelHeight
 float parameters::phi_0() { return phi_start; }
 
 float parameters::col(int i) {
-    if (geometry == CONE && detectorType == CURVED)
+    if (detectorType == CURVED)
         return (i - (centerCol + colShiftFromFilter)) * atan(pixelWidth / sdd);
     else
         return (i - (centerCol + colShiftFromFilter)) * pixelWidth;
@@ -300,7 +289,7 @@ float parameters::col(int i) {
 float parameters::row(int i) { return (i - (centerRow + rowShiftFromFilter)) * pixelHeight; }
 
 float parameters::u(int i, int iphi) {
-    if (geometry == CONE && detectorType == CURVED)
+    if (detectorType == CURVED)
         return col(i);
     else if (normalizeConeAndFanCoordinateFunctions == true && (geometry == CONE || geometry == FAN))
         return col(i) / sdd;
@@ -309,7 +298,7 @@ float parameters::u(int i, int iphi) {
 }
 
 float parameters::u_inv(float val) {
-    if (geometry == CONE && detectorType == CURVED)
+    if (detectorType == CURVED)
         return (val - u_0()) / atan(pixelWidth / sdd);
     else if (normalizeConeAndFanCoordinateFunctions == true && (geometry == CONE || geometry == FAN))
         return (sdd * val - u_0()) / pixelWidth;

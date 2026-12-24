@@ -54,25 +54,28 @@ static std::mutex mutex;
 static const size_t MAX_CACHE_SIZE = 64;
 }  // namespace filter_cache
 
-__global__ void multiplyRampFilterKernel(cufftComplex* G, const float* H, int3 N) {
+__global__ void multiplyRampFilterKernel(cufftComplex* G, const float* H, int3 N, float scalar) {
     const int k = threadIdx.x + blockIdx.x * blockDim.x;
     const int j = threadIdx.y + blockIdx.y * blockDim.y;
     const int i = threadIdx.z + blockIdx.z * blockDim.z;
     if (i >= N.z || j >= N.y || k >= N.x) return;
-    uint64 ind = uint64(i) * uint64(N.y * N.x) + uint64(j * N.x + k);
-    G[ind].x *= H[k];
-    G[ind].y *= H[k];
+    uint64 ind = uint64(i) * uint64(N.y) * N.x + uint64(j) * N.x + k;
+    const float h = H[k] * scalar;
+    G[ind].x *= h;
+    G[ind].y *= h;
 }
 
-__global__ void multiplyComplexFilterKernel(cufftComplex* G, const cufftComplex* H, int3 N) {
+__global__ void multiplyComplexFilterKernel(cufftComplex* G, const cufftComplex* H, int3 N, float scalar) {
     const int k = threadIdx.x + blockIdx.x * blockDim.x;
     const int j = threadIdx.y + blockIdx.y * blockDim.y;
     const int i = threadIdx.z + blockIdx.z * blockDim.z;
     if (i >= N.z || j >= N.y || k >= N.x) return;
-    uint64 ind = uint64(i) * uint64(N.y * N.x) + uint64(j * N.x + k);
+    uint64 ind = uint64(i) * uint64(N.y) * N.x + uint64(j) * N.x + k;
 
-    const float realPart = G[ind].x * H[k].x - G[ind].y * H[k].y;
-    const float imagPart = G[ind].x * H[k].y + G[ind].y * H[k].x;
+    const float hr = H[k].x * scalar;
+    const float hi = H[k].y * scalar;
+    const float realPart = G[ind].x * hr - G[ind].y * hi;
+    const float imagPart = G[ind].x * hi + G[ind].y * hr;
 
     G[ind].x = realPart;
     G[ind].y = imagPart;
@@ -91,7 +94,7 @@ __global__ void setPaddedDataKernel(float* data_padded, float* data, int3 N, int
     const int view_idx = start_i + (int)quo;  // view index
     const int row_idx = (int)rem;             // row index
 
-    float* data_block_start = &data[uint64(view_idx) * uint64(N.z * N.y) + uint64(row_idx * N.z)];
+    float* data_block_start = &data[uint64(view_idx) * uint64(N.z) * N.y + uint64(row_idx) * N.z];
     float val = 0.0f;
 
     if (k < N.z) {
@@ -99,7 +102,7 @@ __global__ void setPaddedDataKernel(float* data_padded, float* data, int3 N, int
             val = data_block_start[k];
         } else {
             const float last_v_sample = float(N.y - 1);
-            float* aProj = &data[uint64(view_idx) * uint64(N.z * N.y)];
+            float* aProj = &data[uint64(view_idx) * uint64(N.z) * N.y];
             const float theShift = helicalPitch / R * (k * T.z + startVals.z);
             const float row_new = row_idx * T.y + startVals.y;
             const float row_old = row_new - theShift;
@@ -139,7 +142,7 @@ __global__ void setFilteredDataKernel(float* data_padded, float* data, int3 N, i
     const int view_idx = start_i + (int)quo;  // view index
     const int row_idx = (int)rem;             // row index
 
-    float* data_block_start = &data[uint64(view_idx) * uint64(N.z * N.y) + uint64(row_idx * N.z)];
+    float* data_block_start = &data[uint64(view_idx) * uint64(N.z) * N.y + uint64(row_idx) * N.z];
 
     if (helicalPitch == 0.0f) {
         data_block_start[k] = data_padded[uint64(task_idx) * uint64(N_pad) + uint64(k)];
@@ -304,19 +307,13 @@ float* rampFilterFrequencyResponseMagnitude(int N, parameters* params, float sca
         return NULL;
     }
 
-    float theExponent = 1.0;
-    if (params->FBPlowpass >= 2.0) {
-        theExponent = 1.0 / (1.0 - log2(1.0 + cos(PI / params->FBPlowpass)));
-    }
-
+    float theExponent = (params->FBPlowpass >= 2.0) ? (1.0 / (1.0 - log2(1.0 + cos(PI / params->FBPlowpass)))) : 0.0f;
     float* H_real = new float[N_over2];
     for (int i = 0; i < N_over2; i++) {
         H_real[i] = H_ramp[i].x * scalar / float(N);
-        if (params->FBPlowpass >= 2.0) {
+        if (theExponent > 0.0f) {
             float omega = float(i) * PI / N;
-            float theWeight = pow(std::max(0.0, (double)cos(omega)), 2.0 * theExponent);
-
-            H_real[i] *= theWeight;
+            H_real[i] *= pow(std::max(0.0, (double)cos(omega)), 2.0 * theExponent);
         }
     }
     cufftDestroy(forward_plan);
@@ -348,11 +345,11 @@ bool conv1D(float*& g, parameters* params, float scalar, int which, float sample
     uint64 N_batch = 512;  // Using the provided value as Batch size
     int numChunks = int(ceil(float(numTotalTasks) / float(N_batch)));
 
-    // Cache lookup (adjusted for Batch-based planning)
-    char key_buf[128];
-    sprintf(key_buf, "fbp_%d_%d_B%llu_%d_%.4f_%.4f_%d_%.4f_%.4f_%.4f", which, params->numCols,
-            (unsigned long long)N_batch, params->geometry, params->pixelWidth, params->sod, params->detectorType,
-            params->FBPlowpass, scalar, sampleShift);
+    // Cache lookup (shape-determining & geometric params only; scalar is applied in multiply kernel)
+    char key_buf[256];
+    snprintf(key_buf, sizeof(key_buf), "fbp_%d_%d_B%llu_%d_%d_%d_%a_%a_%a_%a_%a_%a", which, N_H,
+             (unsigned long long)N_batch, params->geometry, params->detectorType, params->rampID, params->pixelWidth,
+             params->sod, params->sdd, params->FBPlowpass, params->muCoeff, sampleShift);
     std::string key(key_buf);
 
     cufftHandle fft_plan;
@@ -381,9 +378,9 @@ bool conv1D(float*& g, parameters* params, float scalar, int which, float sample
         float* H_real = NULL;
         cufftComplex* H_comp = NULL;
         if (which == 0)
-            H_real = rampFilterFrequencyResponseMagnitude(N_H, params, scalar);
+            H_real = rampFilterFrequencyResponseMagnitude(N_H, params, 1.0f);
         else
-            H_comp = HilbertTransformFrequencyResponse(N_H, params, scalar, sampleShift);
+            H_comp = HilbertTransformFrequencyResponse(N_H, params, 1.0f, sampleShift);
 
         if (H_real != NULL) {
             H_filter = (float*)c10::cuda::CUDACachingAllocator::raw_alloc(N_H_over2 * sizeof(float));
@@ -419,14 +416,8 @@ bool conv1D(float*& g, parameters* params, float scalar, int which, float sample
     cufftComplex* G_filtered =
         (cufftComplex*)c10::cuda::CUDACachingAllocator::raw_alloc((size_t)N_batch * N_H_over2 * sizeof(cufftComplex));
 
-    int3 dataSize;
-    dataSize.x = N_H_over2;  // Fastest dimension (Frequency)
-    dataSize.y = 1;
-    dataSize.z = N_batch;  // Slowest dimension (Batch)
-    int3 origSize;
-    origSize.x = numAngles;
-    origSize.y = numRows;
-    origSize.z = params->numCols;
+    int3 dataSize = make_int3(N_H_over2, 1, N_batch);  // x: Frequency (fastest), z: Batch (slowest)
+    int3 origSize = make_int3(numAngles, numRows, params->numCols);
 
     int numExtrapolate = 0;
     if (params->truncatedScan) numExtrapolate = std::min(N_H - params->numCols - 1, 100);
@@ -458,9 +449,11 @@ bool conv1D(float*& g, parameters* params, float scalar, int which, float sample
             }
             // Multiply Filter
             if (H_filter != 0)
-                multiplyRampFilterKernel<<<dimGrid_viewChunk, dimBlock_viewChunk>>>(G_filtered, H_filter, dataSize);
+                multiplyRampFilterKernel<<<dimGrid_viewChunk, dimBlock_viewChunk>>>(G_filtered, H_filter, dataSize,
+                                                                                    scalar);
             else if (cH_filter != 0)
-                multiplyComplexFilterKernel<<<dimGrid_viewChunk, dimBlock_viewChunk>>>(G_filtered, cH_filter, dataSize);
+                multiplyComplexFilterKernel<<<dimGrid_viewChunk, dimBlock_viewChunk>>>(G_filtered, cH_filter, dataSize,
+                                                                                       scalar);
 
             // IFFT
             if (cufftExecC2R(ifft_plan, (cufftComplex*)G_filtered, (cufftReal*)g_pad) != CUFFT_SUCCESS) {
@@ -529,7 +522,7 @@ double rampImpulseResponse(int N, double T, int n, int rampID) {
                 (PI * pow(-1.0, s) / (0.25 - s_sq) - (2.0 * s_sq + 0.5) / ((s_sq - 0.25) * (s_sq - 0.25))) / (2.0 * PI);
             break;
         case 2:
-            retVal = 1.0 / (PI * (0.25 - s_sq)); // sheep-logan filter
+            retVal = 1.0 / (PI * (0.25 - s_sq));  // sheep-logan filter
             break;
         case 3:
         case 4:
@@ -609,10 +602,81 @@ std::vector<float> rampImpulseResponse_modified(int N, parameters* params) {
         h[i] = float(h_d[i]);
 
         if (i != 0 && params->detectorType == parameters::CURVED) {
-            double s = timeSamples(i, N) * atan(T / (params->sod * 2.0f)) * 2.0f;
+            double s = timeSamples(i, N) * atan(T / params->sod);
             double temp = s / sin(s);
             h[i] *= float(temp * temp);
         }
     }
     return h;
+}
+
+__global__ void zeroPadForOffsetScanKernel(float* g_pad, const float* g, int numAngles, int numRows, int numCols,
+                                           int N_add, bool padOnLeft) {
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    const int j = blockIdx.y * blockDim.y + threadIdx.y;
+    const int i = blockIdx.z * blockDim.z + threadIdx.z;
+    const int numColsPad = numCols + N_add;
+    if (i >= numAngles || j >= numRows || k >= numColsPad) return;
+
+    const uint64 row_in = (uint64(i) * numRows + j) * numCols;
+    const uint64 row_out = (uint64(i) * numRows + j) * numColsPad;
+    const int src_k = padOnLeft ? (k - N_add) : k;
+    g_pad[row_out + k] = (src_k >= 0 && src_k < numCols) ? g[row_in + src_k] : 0.0f;
+}
+
+int zeroPadForOffsetScanCols(parameters* params, bool& padOnLeft) {
+    padOnLeft = false;
+    if (params == NULL || !params->offsetScan || params->helicalPitch != 0.0f ||
+        params->angularRange < 2.0f * PI - 1e-4f)
+        return 0;
+
+    const float r = params->rFOV();
+    int N_add = 0;
+    if (params->geometry != parameters::PARALLEL) {
+        const bool norm_save = params->normalizeConeAndFanCoordinateFunctions;
+        params->normalizeConeAndFanCoordinateFunctions = true;
+
+        float a_min = params->u(0), a_max = params->u(params->numCols - 1);
+        if (params->detectorType == parameters::FLAT) {
+            a_min = atanf(a_min);
+            a_max = atanf(a_max);
+        }
+        const float abs_min = fabsf(params->sod * sinf(a_min) - params->tau * cosf(a_min));
+        const float abs_max = fabsf(params->sod * sinf(a_max) - params->tau * cosf(a_max));
+        padOnLeft = (abs_min < abs_max);
+
+        const float r_ratio = std::max(-1.0f, std::min(1.0f, r / params->sod));
+        const float tau_ratio = std::max(-1.0f, std::min(1.0f, params->tau / params->sod));
+        const float alpha = asinf(padOnLeft ? -r_ratio : r_ratio) + asinf(tau_ratio);
+        const float u_edge = (params->detectorType == parameters::FLAT) ? tanf(alpha) : alpha;
+        N_add = padOnLeft ? int(ceilf(fabsf(params->u_inv(u_edge))))
+                          : (int(ceilf(params->u_inv(u_edge))) - params->numCols);
+
+        params->normalizeConeAndFanCoordinateFunctions = norm_save;
+    } else {
+        const float abs_min = fabsf(params->col(0)), abs_max = fabsf(params->col(params->numCols - 1));
+        padOnLeft = (abs_min < abs_max);
+        N_add = padOnLeft ? int(ceilf(fabsf(params->u_inv(-r)))) : (int(ceilf(params->u_inv(r))) - params->numCols);
+    }
+    return std::max(0, N_add);
+}
+
+float* zeroPadForOffsetScan_GPU(const float* g, parameters* params, int& N_add, bool& padOnLeft) {
+    N_add = zeroPadForOffsetScanCols(params, padOnLeft);
+    if (g == NULL || N_add <= 0) return NULL;
+
+    const int numColsPad = params->numCols + N_add;
+    const size_t nbytes = size_t(params->numAngles) * params->numRows * numColsPad * sizeof(float);
+    float* g_pad = (float*)c10::cuda::CUDACachingAllocator::raw_alloc(nbytes);
+
+    dim3 dimBlock(32, 8, 1);
+    dim3 dimGrid((numColsPad + dimBlock.x - 1) / dimBlock.x, (params->numRows + dimBlock.y - 1) / dimBlock.y,
+                 params->numAngles);
+    zeroPadForOffsetScanKernel<<<dimGrid, dimBlock>>>(g_pad, g, params->numAngles, params->numRows, params->numCols,
+                                                      N_add, padOnLeft);
+    return g_pad;
+}
+
+void freeOffsetScanPad(float* g_pad) {
+    if (g_pad != NULL) c10::cuda::CUDACachingAllocator::raw_delete(g_pad);
 }

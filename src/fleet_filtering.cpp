@@ -27,15 +27,18 @@
 torch::Tensor filtering_backend(torch::Tensor projection, torch::Tensor phis, parameters* params) {
     CHECK_INPUT(projection);
     CHECK_INPUT(phis);
+    TORCH_CHECK(projection.dim() == 3 && projection.size(0) == params->numAngles &&
+                    projection.size(1) == params->numRows && projection.size(2) == params->numCols,
+                "projection shape does not match configured (numAngles, numRows, numCols)");
 
     params->phis = phis.data_ptr<float>();
 
     filteredBackprojection fbp;
-    if (fbp.filterProjections(projection.data_ptr<float>(), NULL, params) == false)
-        printf("Error: filterProjections failed\n");
+    const bool ok = fbp.filterProjections(projection.data_ptr<float>(), NULL, params);
 
     // Safety: ensure parameters object doesn't try to free external pointers
     params->phis = NULL;
+    TORCH_CHECK(ok, "filterProjections failed");
 
     return projection;
 }
@@ -45,7 +48,7 @@ torch::Tensor filtering(torch::Tensor projection, torch::Tensor phis, std::tuple
                         std::tuple<float, float> voxel_size, std::tuple<float, float> center,
                         std::tuple<float, float> geometry_dist, std::tuple<float, float, float> offset, int geometry,
                         int detectorType) {
-    parameters params = unpack_parameters(phis, proj_shape, detector_size, vol_shape, voxel_size, center,
-                                          geometry_dist, offset, geometry, detectorType);
+    parameters params = unpack_parameters(phis, proj_shape, detector_size, vol_shape, voxel_size, center, geometry_dist,
+                                          offset, geometry, detectorType);
     return filtering_backend(projection, phis, &params);
 }

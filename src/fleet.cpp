@@ -14,6 +14,7 @@
 #include <pybind11/stl.h>
 #include <torch/extension.h>
 
+#include <atomic>
 #include <tuple>
 
 #include "../include/filtered_backprojection.h"
@@ -33,6 +34,8 @@ torch::Tensor fbp_backend(torch::Tensor projection, torch::Tensor phis, paramete
 torch::Tensor backproj_backend(torch::Tensor projection, torch::Tensor phis, parameters* params,
                                torch::Tensor outputVolume = torch::Tensor());
 torch::Tensor filtering_backend(torch::Tensor projection, torch::Tensor phis, parameters* params);
+torch::Tensor project_backend(torch::Tensor volume, torch::Tensor phis, parameters* params,
+                              torch::Tensor outputProjection = torch::Tensor());
 
 torch::Tensor fbp(torch::Tensor projection, torch::Tensor phis, std::tuple<int, int, int> proj_shape,
                   std::tuple<float, float> detector_size, std::tuple<int, int, int> vol_shape,
@@ -51,6 +54,12 @@ torch::Tensor backproj(torch::Tensor projection, torch::Tensor phis, std::tuple<
                        std::tuple<float, float> voxel_size, std::tuple<float, float> center,
                        std::tuple<float, float> geometry_dist, std::tuple<float, float, float> offset, int geometry,
                        int detectorType);
+
+torch::Tensor project(torch::Tensor volume, torch::Tensor phis, std::tuple<int, int, int> proj_shape,
+                      std::tuple<float, float> detector_size, std::tuple<int, int, int> vol_shape,
+                      std::tuple<float, float> voxel_size, std::tuple<float, float> center,
+                      std::tuple<float, float> geometry_dist, std::tuple<float, float, float> offset, int geometry,
+                      int detectorType);
 
 class Projector {
    public:
@@ -136,6 +145,8 @@ class Projector {
 
     void set_accuracy(float accurately) { params.accurately = accurately; }
 
+    void set_offsetScan(bool aFlag) { params.offsetScan = aFlag; }
+
     void set_angles(torch::Tensor phis) {
         this->phis = phis;
         _update_angle_params(phis);
@@ -152,15 +163,27 @@ class Projector {
         return fbp_backend(projection, phis, &params, this->volume);
     }
 
-    torch::Tensor backproj(torch::Tensor projection, torch::Tensor phis) {
+    torch::Tensor backproj(torch::Tensor projection, torch::Tensor phis, bool reuse_buffer = true) {
+        torch::Tensor buf = reuse_buffer ? this->volume : torch::Tensor();
         if (phis.numel() == 0) {
             if (this->phis.numel() == 0) {
                 throw std::runtime_error("phis must be set before or during backproj call");
             }
-            return backproj_backend(projection, this->phis, &params, this->volume);
+            return backproj_backend(projection, this->phis, &params, buf);
         }
         _update_angle_params(phis);
-        return backproj_backend(projection, phis, &params, this->volume);
+        return backproj_backend(projection, phis, &params, buf);
+    }
+
+    torch::Tensor project(torch::Tensor volume, torch::Tensor phis) {
+        if (phis.numel() == 0) {
+            if (this->phis.numel() == 0) {
+                throw std::runtime_error("phis must be set before or during project call");
+            }
+            return project_backend(volume, this->phis, &params);
+        }
+        _update_angle_params(phis);
+        return project_backend(volume, phis, &params);
     }
 
     torch::Tensor filtering(torch::Tensor projection, torch::Tensor phis) {
@@ -176,11 +199,13 @@ class Projector {
 
    private:
     void _update_angle_params(torch::Tensor phis) {
+        static std::atomic<uint64_t> next_phis_version{1};
         if (phis.numel() > 0) {
             params.numAngles = phis.size(0);
             params.phi_start = phis[0].item<float>();
             params.phi_end = phis[params.numAngles - 1].item<float>();
             params.angularRange = std::abs(params.phi_end - params.phi_start + params.T_phi());
+            params.phis_version = next_phis_version.fetch_add(1, std::memory_order_relaxed);
         }
     }
 };
@@ -189,6 +214,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("fbp", &fbp, "Run FLEET FBP on GPU and return volume");
     m.def("filtering", &filtering, "Run FLEET Filtering on GPU");
     m.def("backproj", &backproj, "Run FLEET Backprojection on GPU and return volume");
+    m.def("project", &project, "Run FLEET Projection on GPU and return projection");
 
     pybind11::class_<Projector>(m, "Projector")
         .def(pybind11::init<>())
@@ -213,6 +239,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
         .def("set_projector", &Projector::set_projector, pybind11::arg("engineTypeStr"))
         .def("set_accuracy", &Projector::set_accuracy, pybind11::arg("accurately"))
+        .def("set_offsetScan", &Projector::set_offsetScan, pybind11::arg("aFlag"))
 
         .def("set_angles", &Projector::set_angles, pybind11::arg("phis"))
         .def("fbp", &Projector::fbp, pybind11::arg("projection"), pybind11::arg("phis"))
@@ -220,10 +247,19 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
             "fbp", [](Projector& p, torch::Tensor projection) { return p.fbp(projection, torch::Tensor()); },
             pybind11::arg("projection"))
 
-        .def("backproj", &Projector::backproj, pybind11::arg("projection"), pybind11::arg("phis"))
+        .def("backproj", &Projector::backproj, pybind11::arg("projection"), pybind11::arg("phis"),
+             pybind11::arg("reuse_buffer") = true)
         .def(
-            "backproj", [](Projector& p, torch::Tensor projection) { return p.backproj(projection, torch::Tensor()); },
-            pybind11::arg("projection"))
+            "backproj",
+            [](Projector& p, torch::Tensor projection, bool reuse_buffer) {
+                return p.backproj(projection, torch::Tensor(), reuse_buffer);
+            },
+            pybind11::arg("projection"), pybind11::arg("reuse_buffer") = true)
+
+        .def("project", &Projector::project, pybind11::arg("volume"), pybind11::arg("phis"))
+        .def(
+            "project", [](Projector& p, torch::Tensor volume) { return p.project(volume, torch::Tensor()); },
+            pybind11::arg("volume"))
 
         .def("filtering", &Projector::filtering, pybind11::arg("projection"), pybind11::arg("phis"))
         .def(
