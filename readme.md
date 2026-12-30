@@ -118,6 +118,22 @@ It includes additional features and differs slightly from LEAP's logic. (In part
 FLEET provides substantial throughput improvements over LEAP on NVIDIA GPUs (tested on the RTX A6000).
 
 ![Benchmark Results](benchmark_results.png)
+
+## Citation
+
+If you use FLEET in your research, please cite this paper:
+
+```bibtex
+@article{yu2026efficient,
+  title={Efficient Noise Context-Aware Representation for Low-Dose CT Denoising},
+  author={Yu, Minwoo and Bennett, N Robert and Baek, Jongduk and Wang, Adam S},
+  journal={arXiv preprint arXiv:2608.10343},
+  year={2026}
+}
+```
+As FLEET is built upon [LEAP](https://github.com/llnl/LEAP), please also consider citing the original LEAP repository.
+
 ## License
 
 This project is licensed under the MIT License - see the LICENSE file for details.
+
