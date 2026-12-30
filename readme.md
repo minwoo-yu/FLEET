@@ -121,7 +121,7 @@ FLEET provides substantial throughput improvements over LEAP on NVIDIA GPUs (tes
 
 ## Citation
 
-If you use FLEET in your research, please cite this paper (A technical paper will be released soon.):
+If you use FLEET in your research, please cite this paper (A technical paper will be released soon):
 
 ```bibtex
 @article{yu2026efficient,
