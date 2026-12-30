@@ -9,57 +9,74 @@ except ImportError:
 
 class _ProjectFunction(Function):
     @staticmethod
-    def forward(ctx, volume, phis, backend_proj):
+    def forward(ctx, volume, phis, target, do_weight):
         ctx.save_for_backward(phis)
-        ctx.backend_proj = backend_proj
-        return backend_proj.project(volume, phis)
+        ctx.target = target
+        ctx.do_weight = do_weight
+        if isinstance(target, tuple):
+            return backend.project(volume, phis, *target, do_weight)
+        return target.project(volume, phis, do_weight)
 
     @staticmethod
     def backward(ctx, grad_output):
         (phis,) = ctx.saved_tensors
-        grad_in = _BackprojFunction.apply(grad_output.contiguous(), phis, ctx.backend_proj)
-        return grad_in, None, None
+        grad_in = _BackprojFunction.apply(grad_output.contiguous(), phis, ctx.target, ctx.do_weight)
+        return grad_in, None, None, None
 
 
 class _BackprojFunction(Function):
     @staticmethod
-    def forward(ctx, projection, phis, backend_proj):
+    def forward(ctx, projection, phis, target, do_weight):
         ctx.save_for_backward(phis)
-        ctx.backend_proj = backend_proj
-        return backend_proj.backproj(projection, phis, False)
+        ctx.target = target
+        ctx.do_weight = do_weight
+        if isinstance(target, tuple):
+            return backend.backproj(projection, phis, *target, do_weight)
+        return target.backproj(projection, phis, False, do_weight)
 
     @staticmethod
     def backward(ctx, grad_output):
         (phis,) = ctx.saved_tensors
-        grad_in = _ProjectFunction.apply(grad_output.contiguous(), phis, ctx.backend_proj)
-        return grad_in, None, None
+        grad_in = _ProjectFunction.apply(grad_output.contiguous(), phis, ctx.target, ctx.do_weight)
+        return grad_in, None, None, None
 
 
-class _StandaloneProjectFunction(Function):
+class _FilteringFunction(Function):
     @staticmethod
-    def forward(ctx, volume, phis, geom_args):
+    def forward(ctx, projection, phis, target):
         ctx.save_for_backward(phis)
-        ctx.geom_args = geom_args
-        return backend.project(volume, phis, *geom_args)
+        ctx.target = target
+        out = projection.clone(memory_format=torch.contiguous_format)
+        if isinstance(target, tuple):
+            return backend.filtering(out, phis, *target, False)
+        return target.filtering(out, phis, False)
 
     @staticmethod
     def backward(ctx, grad_output):
         (phis,) = ctx.saved_tensors
-        grad_in = _StandaloneBackprojFunction.apply(grad_output.contiguous(), phis, ctx.geom_args)
-        return grad_in, None, None
+        grad_in = grad_output.clone(memory_format=torch.contiguous_format)
+        if isinstance(ctx.target, tuple):
+            return backend.filtering(grad_in, phis, *ctx.target, True), None, None
+        return ctx.target.filtering(grad_in, phis, True), None, None
 
 
-class _StandaloneBackprojFunction(Function):
+class _FBPFunction(Function):
     @staticmethod
-    def forward(ctx, projection, phis, geom_args):
+    def forward(ctx, projection, phis, target):
         ctx.save_for_backward(phis)
-        ctx.geom_args = geom_args
-        return backend.backproj(projection, phis, *geom_args)
+        ctx.target = target
+        proj_buf = projection.clone(memory_format=torch.contiguous_format)
+        if isinstance(target, tuple):
+            return backend.fbp(proj_buf, phis, *target)
+        return target.fbp(proj_buf, phis, False)
 
     @staticmethod
     def backward(ctx, grad_output):
         (phis,) = ctx.saved_tensors
-        grad_in = _StandaloneProjectFunction.apply(grad_output.contiguous(), phis, ctx.geom_args)
+        if isinstance(ctx.target, tuple):
+            grad_in = backend.fbp_adjoint(grad_output.contiguous(), phis, *ctx.target)
+        else:
+            grad_in = ctx.target.fbp_adjoint(grad_output.contiguous(), phis)
         return grad_in, None, None
 
 
@@ -78,43 +95,78 @@ class Projector:
 
     def _resolve_phis(self, phis):
         if phis is not None:
-            self._phis = phis
             return phis
         if self._phis is None:
             raise RuntimeError("phis must be set before or during projection/backprojection call")
         return self._phis
 
-    def project(self, volume, phis=None):
+    def project(self, volume, phis=None, do_weight=False):
         phis_t = self._resolve_phis(phis)
-        if torch.is_grad_enabled() and volume.requires_grad:
-            return _ProjectFunction.apply(volume, phis_t, self._backend)
-        return self._backend.project(volume, phis_t)
+        out = (
+            _ProjectFunction.apply(volume, phis_t, self._backend, do_weight)
+            if torch.is_grad_enabled() and volume.requires_grad
+            else self._backend.project(volume, phis_t, do_weight)
+        )
+        if phis is not None:
+            self._phis = phis
+        return out
 
-    def backproj(self, projection, phis=None):
+    def backproj(self, projection, phis=None, do_weight=True, reuse_buffer=False):
         phis_t = self._resolve_phis(phis)
-        if torch.is_grad_enabled() and projection.requires_grad:
-            return _BackprojFunction.apply(projection, phis_t, self._backend)
-        return self._backend.backproj(projection, phis_t, True)
+        out = (
+            _BackprojFunction.apply(projection, phis_t, self._backend, do_weight)
+            if torch.is_grad_enabled() and projection.requires_grad
+            else self._backend.backproj(projection, phis_t, reuse_buffer, do_weight)
+        )
+        if phis is not None:
+            self._phis = phis
+        return out
+
+    def fbp(self, projection, phis=None, reuse_buffer=False):
+        phis_t = self._resolve_phis(phis)
+        out = (
+            _FBPFunction.apply(projection, phis_t, self._backend)
+            if torch.is_grad_enabled() and projection.requires_grad
+            else self._backend.fbp(projection, phis_t, reuse_buffer)
+        )
+        if phis is not None:
+            self._phis = phis
+        return out
+
+    def filtering(self, projection, phis=None):
+        phis_t = self._resolve_phis(phis)
+        out = (
+            _FilteringFunction.apply(projection, phis_t, self._backend)
+            if torch.is_grad_enabled() and projection.requires_grad
+            else self._backend.filtering(projection, phis_t, False)
+        )
+        if phis is not None:
+            self._phis = phis
+        return out
 
     def __getattr__(self, name):
         return getattr(self._backend, name)
 
 
-def project(volume, phis, *geom_args):
+def project(volume, phis, *geom_args, do_weight=False):
     if torch.is_grad_enabled() and volume.requires_grad:
-        return _StandaloneProjectFunction.apply(volume, phis, geom_args)
-    return backend.project(volume, phis, *geom_args)
+        return _ProjectFunction.apply(volume, phis, geom_args, do_weight)
+    return backend.project(volume, phis, *geom_args, do_weight)
 
 
-def backproj(projection, phis, *geom_args):
+def backproj(projection, phis, *geom_args, do_weight=True):
     if torch.is_grad_enabled() and projection.requires_grad:
-        return _StandaloneBackprojFunction.apply(projection, phis, geom_args)
-    return backend.backproj(projection, phis, *geom_args)
+        return _BackprojFunction.apply(projection, phis, geom_args, do_weight)
+    return backend.backproj(projection, phis, *geom_args, do_weight)
 
 
-def fbp(*args, **kwargs):
-    return backend.fbp(*args, **kwargs)
+def fbp(projection, phis, *geom_args):
+    if torch.is_grad_enabled() and projection.requires_grad:
+        return _FBPFunction.apply(projection, phis, geom_args)
+    return backend.fbp(projection, phis, *geom_args)
 
 
-def filtering(*args, **kwargs):
-    return backend.filtering(*args, **kwargs)
+def filtering(projection, phis, *geom_args):
+    if torch.is_grad_enabled() and projection.requires_grad:
+        return _FilteringFunction.apply(projection, phis, geom_args)
+    return backend.filtering(projection, phis, *geom_args)

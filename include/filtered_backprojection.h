@@ -17,7 +17,6 @@
 #include <stdlib.h>
 
 #include "parameters.h"
-#include "projectors.h"
 
 /**
  *  filteredBackprojection class
@@ -31,11 +30,12 @@ class filteredBackprojection {
     // filteredBackprojection();
     // ~filteredBackprojection();
 
-    bool HilbertFilterProjections(float* g, parameters* params, float scalar, float sampleShift = 0.0);
+    // bool HilbertFilterProjections(float* g, parameters* params, float scalar, float sampleShift = 0.0);
     bool rampFilterProjections(float* g, parameters* params, float scalar);
-    bool filterProjections(float* g, float* g_out, parameters* ctParams);
+    bool filterProjections(float* g, parameters* ctParams, bool adjoint = false);
 
     bool execute(float* g, float* f, parameters* params);
+    bool executeAdjoint(float* g_out, float* f_grad, parameters* params);
 
    private:
     bool convolve1D(float* g, parameters* params, float scalar, int whichFilter, float sampleShift = 0.0);

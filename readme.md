@@ -49,10 +49,15 @@ projector.set_angles(phis)
 # 4. ETC settings
 projector.set_projector("SF") 
 # SF (separable footprint-based accurate, but slow) or VD (voxel-driven-based fast, but less accurate, support backprojection only (will be further expanded))
-projector.set_accuracy(1) 
-# (eg. 0 -> Recon all voxels with relatively high accuracy. math.pi/6 -> Switches to a more accurate mode only when the half-cone angle is greater than 30deg.)  
-projector.set_offsetScan(True) 
-# (e.g., half detector offset scan)
+projector.set_accuracy(0)
+# CBCT SF backproj only; default is 0 (exact 3-tap for all voxels, recommended for training / matched adjoint gradient).
+# e.g., math.pi/2 -> fast 2-tap vertical approx for all voxels; math.pi/6 -> switches to 3-tap only where half-cone angle > 30 deg.
+projector.do_offsetScan() 
+# (e.g., half detector offset scan; default is False)
+projector.do_extrapolation()
+# (Optional: replicate-pad detector edges during backproj/FBP for lateral truncation; default is False)
+print(projector.summary())
+# Summarize geometric parameters
 
 # 5. Execute
 projection = projector.project(volume)    # Forward Projection
@@ -94,12 +99,19 @@ volume = fleet.fbp(
 
 ### 3. Notes
 
-- **Autograd Support:** Both `Projector.project` / `Projector.backproj` and the standalone `fleet.project` / `fleet.backproj` support PyTorch autograd (adjoint pair) when `requires_grad=True`, enabling iterative reconstruction such as FISTA-TV. (`fbp` and `filtering` do not support autograd and modify `projection` in-place.)
+- **Autograd Support:** All four operations (`project`, `backproj`, `filtering`, `fbp`) in both `Projector` and standalone `fleet.*` APIs support PyTorch autograd (exact adjoint gradients) when `requires_grad=True`, enabling iterative reconstruction (e.g., FISTA-TV) and end-to-end deep learning pipelines. When autograd is active, `fbp` and `filtering` run out-of-place without mutating the input tensor (under `torch.no_grad()` or `requires_grad=False`, they modify contiguous `projection` in-place).
+
+- **`do_weight` (`project` / `backproj`):** `backproj` defaults to `do_weight=True` (FBP-weighted backprojection), so `projector.backproj(projector.filtering(g))` matches `projector.fbp(g)`. 
+`project` defaults to `do_weight=False`. For iterative reconstruction (IR) that requires the exact adjoint pair (`A`, `A^T`), call `backproj(..., do_weight=False)`. Both `do_weight=False` and `do_weight=True` form exact autograd adjoint pairs between `project` and `backproj`.
+
+- **`reuse_buffer` (`Projector.fbp` / `Projector.backproj`):** Defaults to `False`, returning a fresh output volume on each call so consecutive calls do not overwrite earlier results. Pass `reuse_buffer=True` if reuse the buffer is required to reduce peak VRAM (subsequent calls will overwrite the previously returned tensor; ignored when autograd is active).
+
+- **Batch Support:** All four operations (`project`, `backproj`, `filtering`, `fbp`) accept both 3D tensors (`[numAngles, numRows, numCols]` / `[numZ, numY, numX]`) and 4D batched tensors (`[B, numAngles, numRows, numCols]` / `[B, numZ, numY, numX]`) (for 2D FAN/PARALLEL, stacking samples along numRows/numZ in 3D is faster than 4D batching).
 
 - In FLEET, “SF” is based on [3D Forward and Back-Projection for X-Ray CT Using Separable Footprints](https://ieeexplore.ieee.org/abstract/document/5482021), just like the original LEAP implementation, but with some modifications.
 If there is a significant difference between the voxel size and the detector size, I do not recommend using this.
 Also, "SF" mode may not be identical to LEAP. 
-It includes the following additional features and differs slightly from LEAP's logic.
+It includes additional features and differs slightly from LEAP's logic. (In particular, for a strict forward-backward gradient pair in CBCT, keeping the default projector.set_accuracy(0) is recommended.)
 
 ## Benchmark Performance
 

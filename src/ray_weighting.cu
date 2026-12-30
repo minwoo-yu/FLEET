@@ -14,8 +14,6 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <thrust/device_ptr.h>
-#include <thrust/fill.h>
 
 #include <algorithm>
 #include <iostream>
@@ -25,7 +23,8 @@
 #include <unordered_map>
 #include <vector>
 
-#include "../include/cuda_utils.h"
+#include "../include/cuda_utils.cuh"
+#include "../include/ramp_filter.cuh"
 #include "../include/ray_weighting.cuh"
 
 namespace weight_cache {
@@ -49,41 +48,42 @@ static const size_t MAX_CACHE_SIZE = 64;
 
 using namespace std;
 
-/**
- * Polar weight generation kernel (independent of view angle)
- * Shapes:
- * - w: [numRows] Detector Row
- * - centerRow: Detector row center index
- * - pixelHeight: Detector pixel height
- * - sdd: Source to Detector Distance
- **/
-__global__ void setPolarWeightsKernel(float* w, int numRows, float centerRow, float pixelHeight, float sdd) {
-    const int iv = blockIdx.x * blockDim.x + threadIdx.x;
-    if (iv >= numRows) return;
-
-    float v = (float(iv) - centerRow) * pixelHeight / sdd;
-    w[iv] = sqrtf(1.0f + v * v);
-}
-
-/**
- * View-dependent polar weighting kernel
- * Shapes:
- * - g: [N.x, N.y, N.z] View x Detector Row x Detector Column
- * - w_polar: [N.y] (if is1D) or [N.x, N.y]
- * - doInverse: Divide by w_polar if true, else multiply
- * - is1D: True when w_polar is view-independent [N.y]
- **/
-__global__ void applyViewDependentPolarWeightsKernel(float* g, const float* w_polar, const int3 N, const bool doInverse,
-                                                     const bool is1D) {
-    const int i = threadIdx.x + blockIdx.x * blockDim.x;
-    const int j = threadIdx.y + blockIdx.y * blockDim.y;
-    const int k = threadIdx.z + blockIdx.z * blockDim.z;
-    if (i >= N.x || j >= N.y || k >= N.z) return;
-
-    const float wp = w_polar[is1D ? j : (i * N.y + j)];
-    const uint64 idx = uint64(i) * uint64(N.y) * N.z + uint64(j) * N.z + k;
-    g[idx] = doInverse ? (g[idx] / wp) : (g[idx] * wp);
-}
+// /**
+//  * Polar weight generation kernel (independent of view angle)
+//  * Shapes:
+//  * - w: [numRows] Detector Row
+//  * - centerRow: Detector row center index
+//  * - pixelHeight: Detector pixel height
+//  * - sdd: Source to Detector Distance
+//  **/
+// __global__ void setPolarWeightsKernel(float* w, int numRows, float centerRow, float pixelHeight, float sdd) {
+//     const int iv = blockIdx.x * blockDim.x + threadIdx.x;
+//     if (iv >= numRows) return;
+//
+//     float v = (float(iv) - centerRow) * pixelHeight / sdd;
+//     w[iv] = sqrtf(1.0f + v * v);
+// }
+//
+// /**
+//  * View-dependent polar weighting kernel
+//  * Shapes:
+//  * - g: [N.x, N.y, N.z] View x Detector Row x Detector Column
+//  * - w_polar: [N.y] (if is1D) or [N.x, N.y]
+//  * - doInverse: Divide by w_polar if true, else multiply
+//  * - is1D: True when w_polar is view-independent [N.y]
+//  **/
+// __global__ void applyViewDependentPolarWeightsKernel(float* g, const float* w_polar, const int3 N, const bool
+// doInverse,
+//                                                      const bool is1D) {
+//     const int i = threadIdx.x + blockIdx.x * blockDim.x;
+//     const int j = threadIdx.y + blockIdx.y * blockDim.y;
+//     const int k = threadIdx.z + blockIdx.z * blockDim.z;
+//     if (i >= N.x || j >= N.y || k >= N.z) return;
+//
+//     const float wp = w_polar[is1D ? j : (i * N.y + j)];
+//     const uint64 idx = uint64(i) * uint64(N.y) * N.z + uint64(j) * N.z + k;
+//     g[idx] = doInverse ? (g[idx] / wp) : (g[idx] * wp);
+// }
 
 /**
  * Pre-ramp ray/view weight application kernel
@@ -192,7 +192,7 @@ __host__ __device__ __forceinline__ float computeOffsetS(int u_idx, int geometry
  **/
 __global__ void setOffsetScanWeightsKernel(float* w, int geometry, int numRows, int numCols, float centerCol,
                                            float pixelWidth, float sod, float sdd, int detectorType, float tau,
-                                           float delta) {
+                                           float delta, bool overwrite) {
     const int u_idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (u_idx >= numCols) return;
 
@@ -213,7 +213,12 @@ __global__ void setOffsetScanWeightsKernel(float* w, int geometry, int numRows, 
         }
     }
     const float mult = fmaxf(1e-12f, theWeight);
-    for (int v = 0; v < numRows; v++) w[v * numCols + u_idx] *= mult;
+    for (int v = 0; v < numRows; v++) {
+        if (overwrite)
+            w[v * numCols + u_idx] = mult;
+        else
+            w[v * numCols + u_idx] *= mult;
+    }
 }
 
 /**
@@ -385,7 +390,9 @@ static float* setViewWeights(parameters* params) {
         const int start = (maxIdx + 1) % N;
 
         // period in {PI, 2*PI}: 1.5*PI distinguishes 2*PI (needs 0.5x for opposite rays) from PI
-        const double scale = ((!(params->offsetScan && isFull) && period > 1.5 * PI) ? 0.5 : 1.0) / T_phi;
+        bool padOnLeft = false;
+        const bool doOffset = (zeroPadForOffsetScanCols(params, padOnLeft) > 0);
+        const double scale = ((!doOffset && period > 1.5 * PI) ? 0.5 : 1.0) / T_phi;
         for (int s = 0; s < N;) {
             int e = s;
             double sum = 0.0;
@@ -415,7 +422,8 @@ static float* setViewWeights(parameters* params) {
 static float* setPreRampFilterWeights(parameters* params) {
     const bool isConeOrFan = params->geometry != parameters::PARALLEL;
     const bool isFull = params->angularRange >= 2.0f * PI - 1e-4f;
-    const bool doOffset = params->offsetScan && isFull;
+    bool padOnLeft = false;
+    const bool doOffset = (zeroPadForOffsetScanCols(params, padOnLeft) > 0);
     if (params->offsetScan && !isFull) printf("Error: offsetScan requires at least 360 degree scan!\n");
     if (!isConeOrFan && !doOffset) return NULL;
 
@@ -432,9 +440,6 @@ static float* setPreRampFilterWeights(parameters* params) {
             setPreRampCorrectionKernel<<<gridCol, 256>>>(w, params->numRows, params->numCols, params->centerCol,
                                                          params->pixelWidth, params->sod, params->sdd,
                                                          params->detectorType, params->tau);
-    } else {
-        thrust::fill(thrust::device_ptr<float>(w),
-                     thrust::device_ptr<float>(w) + (size_t)params->numRows * params->numCols, 1.0f);
     }
     if (doOffset) {
         // source at +Y: s_min (u=0, left) / s_max (u=N-1, right) = signed distance from isocenter to edge rays.
@@ -445,19 +450,19 @@ static float* setPreRampFilterWeights(parameters* params) {
         const float delta = (fabsf(s_max) < fabsf(s_min)) ? -fabsf(s_max) : fabsf(s_min);
         setOffsetScanWeightsKernel<<<gridCol, 256>>>(w, params->geometry, params->numRows, params->numCols,
                                                      params->centerCol, params->pixelWidth, params->sod, params->sdd,
-                                                     params->detectorType, params->tau, delta);
+                                                     params->detectorType, params->tau, delta, !isConeOrFan);
     }
     return w;
 }
 
-static float* setViewDependentPolarWeights(parameters* params) {
-    if (params->numRows <= 0) return NULL;
-
-    float* w = (float*)c10::cuda::CUDACachingAllocator::raw_alloc(sizeof(float) * params->numRows);
-    setPolarWeightsKernel<<<(params->numRows + 255) / 256, 256>>>(w, params->numRows, params->centerRow,
-                                                                  params->pixelHeight, params->sdd);
-    return w;
-}
+// static float* setViewDependentPolarWeights(parameters* params) {
+//     if (params->numRows <= 0) return NULL;
+//
+//     float* w = (float*)c10::cuda::CUDACachingAllocator::raw_alloc(sizeof(float) * params->numRows);
+//     setPolarWeightsKernel<<<(params->numRows + 255) / 256, 256>>>(w, params->numRows, params->centerRow,
+//                                                                   params->pixelHeight, params->sdd);
+//     return w;
+// }
 
 // ---  Wrapper Functions ---
 bool applyPreRampFilterWeights(float* g, parameters* params) {
@@ -466,11 +471,13 @@ bool applyPreRampFilterWeights(float* g, parameters* params) {
     const bool use_cache = (params->phis_version != 0);
 
     if (use_cache) {
+        int dev_id = 0;
+        cudaGetDevice(&dev_id);
         char key_buf[384];
-        snprintf(key_buf, sizeof(key_buf), "pre_%d_%d_%d_%d_%a_%a_%a_%a_%a_%a_%a_%a_%d_%llu", params->geometry,
-                 params->detectorType, params->numRows, params->numCols, params->pixelHeight, params->pixelWidth,
-                 params->centerRow, params->centerCol, params->sod, params->sdd, params->tau, params->helicalPitch,
-                 int(params->offsetScan), (unsigned long long)params->phis_version);
+        snprintf(key_buf, sizeof(key_buf), "pre_d%d_%d_%d_%d_%d_%a_%a_%a_%a_%a_%a_%a_%a_%d_%llu", dev_id,
+                 params->geometry, params->detectorType, params->numRows, params->numCols, params->pixelHeight,
+                 params->pixelWidth, params->centerRow, params->centerCol, params->sod, params->sdd, params->tau,
+                 params->helicalPitch, int(params->offsetScan), (unsigned long long)params->phis_version);
         std::string key(key_buf);
 
         weight_cache::mutex.lock();
@@ -495,7 +502,6 @@ bool applyPreRampFilterWeights(float* g, parameters* params) {
     }
 
     if (w_ray != NULL || w_view != NULL) {
-        cudaSetDevice(0);
         int3 N = make_int3(params->numAngles, params->numRows, params->numCols);
         dim3 dimBlock = setBlockSize(N);
         dim3 dimGrid(int(ceil(double(N.x) / double(dimBlock.x))), int(ceil(double(N.y) / double(dimBlock.y))),
@@ -509,35 +515,34 @@ bool applyPreRampFilterWeights(float* g, parameters* params) {
     return true;
 }
 
-bool applyViewDependentPolarWeights(float* g, parameters* params, float* w_in, bool doInverse) {
-    cudaSetDevice(0);
-    int3 N = make_int3(params->numAngles, params->numRows, params->numCols);
-
-    float* w = NULL;
-    bool is_temp_w = false;
-
-    if (w_in == NULL) {
-        w = setViewDependentPolarWeights(params);
-        is_temp_w = true;
-    } else {
-        // If external weight is provided, we copy it to GPU
-        w = (float*)c10::cuda::CUDACachingAllocator::raw_alloc(params->numRows * params->numAngles * sizeof(float));
-        cudaMemcpy(w, w_in, params->numRows * params->numAngles * sizeof(float), cudaMemcpyHostToDevice);
-        is_temp_w = true;
-    }
-
-    if (w == NULL) return false;
-
-    dim3 dimBlock = setBlockSize(N);
-    dim3 dimGrid = setGridSize(N, dimBlock);
-    applyViewDependentPolarWeightsKernel<<<dimGrid, dimBlock>>>(g, w, N, doInverse, w_in == NULL);
-
-    if (is_temp_w && w) {
-        c10::cuda::CUDACachingAllocator::raw_delete(w);
-    }
-
-    return true;
-}
+// bool applyViewDependentPolarWeights(float* g, parameters* params, float* w_in, bool doInverse) {
+//     int3 N = make_int3(params->numAngles, params->numRows, params->numCols);
+//
+//     float* w = NULL;
+//     bool is_temp_w = false;
+//
+//     if (w_in == NULL) {
+//         w = setViewDependentPolarWeights(params);
+//         is_temp_w = true;
+//     } else {
+//         // If external weight is provided, we copy it to GPU
+//         w = (float*)c10::cuda::CUDACachingAllocator::raw_alloc(params->numRows * params->numAngles * sizeof(float));
+//         cudaMemcpy(w, w_in, params->numRows * params->numAngles * sizeof(float), cudaMemcpyHostToDevice);
+//         is_temp_w = true;
+//     }
+//
+//     if (w == NULL) return false;
+//
+//     dim3 dimBlock = setBlockSize(N);
+//     dim3 dimGrid = setGridSize(N, dimBlock);
+//     applyViewDependentPolarWeightsKernel<<<dimGrid, dimBlock>>>(g, w, N, doInverse, w_in == NULL);
+//
+//     if (is_temp_w && w) {
+//         c10::cuda::CUDACachingAllocator::raw_delete(w);
+//     }
+//
+//     return true;
+// }
 
 bool needsBackprojRayWeights(const parameters* params) {
     if (params == NULL) return false;

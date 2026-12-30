@@ -18,11 +18,10 @@
 #include "parameters.h"
 
 /**
- * Launches the separable footprint backprojection kernel for a single view chunk.
+ * Launches the separable footprint backprojection kernel for the active geometry.
  */
-bool launchBackproject_SF(cudaTextureObject_t g_txt, const int4& N_g_chunk, const float4& T_g, const float4& startVal_g,
-                          float* f, const int4& N_f, const float4& T_f, const float4& startVal_f,
-                          const parameters* params, float rFOVsq, const float2* dev_phis_trig, bool doWeight = false,
-                          bool accum = false);
+bool launchBackproject_SF(const float* g, const int4& N_g, const float4& T_g, const float4& startVal_g, float* f,
+                          const int4& N_f, const float4& T_f, const float4& startVal_f, const parameters* params,
+                          float rFOVsq, const float2* dev_phis_trig, bool doWeight = false);
 
 #endif

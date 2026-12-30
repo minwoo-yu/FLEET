@@ -3,7 +3,7 @@ from torch.utils.cpp_extension import BuildExtension, CUDAExtension
 
 setup(
     name="fleet",
-    version="1.0.0",
+    version="1.1.0",
     packages=["fleet"],
     package_dir={"fleet": "."},
     ext_modules=[
@@ -16,7 +16,6 @@ setup(
                 "src/fleet_backproj.cpp",
                 "src/fleet_project.cpp",
                 "src/filtered_backprojection.cpp",
-                "src/projectors.cpp",
                 "src/parameters.cpp",
                 "src/cpu_utils.cpp",
                 "src/operators.cu",

@@ -20,8 +20,8 @@
 /**
  * Launches the separable footprint forward projection kernel for the active geometry.
  */
-bool launchProject_SF(float* g, const int4& N_g, const float4& T_g, const float4& startVal_g, cudaTextureObject_t f_txt,
+bool launchProject_SF(float* g, const float* f, const int4& N_g, const float4& T_g, const float4& startVal_g,
                       const int4& N_f, const float4& T_f, const float4& startVal_f, const parameters* params,
-                      float rFOVsq, const float2* dev_phis_trig, bool accum = false);
+                      float rFOVsq, const float2* dev_phis_trig, bool doWeight = false);
 
 #endif

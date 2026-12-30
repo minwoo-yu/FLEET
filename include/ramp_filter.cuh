@@ -23,20 +23,20 @@
  * Hilbert and ramp filters to the projection data and 2D ramp filter applied to the z-slices of a volume.
  */
 
-#ifdef __INCLUDE_CUFFT
 #include <cufft.h>
-cufftComplex* HilbertTransformFrequencyResponse(int N, parameters* params, float scalar = 1.0, float sampleShift = 0.0);
+// cufftComplex* HilbertTransformFrequencyResponse(int N, parameters* params, float scalar = 1.0, float sampleShift = 0.0);
 float* rampFilterFrequencyResponseMagnitude(int N, parameters* params, float scalar = 1.0);
-#endif
 
 std::vector<float> rampImpulseResponse_modified(int N, parameters* params);
 
 bool conv1D(float*& g, parameters* params, float scalar = 1.0, int which = 0, float sampleShift = 0.0);
-bool Hilbert1D(float*& g, parameters* params, float scalar = 1.0, float sampleShift = 0.0);
+// bool Hilbert1D(float*& g, parameters* params, float scalar = 1.0, float sampleShift = 0.0);
 bool rampFilter1D(float*& g, parameters* params, float scalar = 1.0);
 
 int zeroPadForOffsetScanCols(parameters* params, bool& padOnLeft);
 float* zeroPadForOffsetScan_GPU(const float* g, parameters* params, int& N_add, bool& padOnLeft);
+float* allocOffsetScanPad_GPU(parameters* params, int& N_add, bool& padOnLeft);
+void cropFromOffsetScan_GPU(float* g_out, const float* g_pad, parameters* params, int N_add, bool padOnLeft);
 void freeOffsetScanPad(float* g_pad);
 
 #endif

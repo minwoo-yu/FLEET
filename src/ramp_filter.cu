@@ -11,41 +11,37 @@
 // cuda module for GPU-based ramp and Hilbert filters
 ////////////////////////////////////////////////////////////////////////////////
 #include <c10/cuda/CUDACachingAllocator.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <cufft.h>
 
 #include <algorithm>
 #include <cstdio>
 #include <iostream>
-
-#include "../include/cpu_utils.h"
-#include "../include/cuda_utils.h"
-#include "../include/ramp_filter.cuh"
-
-#ifdef __INCLUDE_CUFFT
-#include <cufft.h>
-
 #include <list>
 #include <mutex>
 #include <string>
 #include <unordered_map>
 
-#ifndef PI
-#define PI 3.141592653589793
-#endif
+#include "../include/cpu_utils.h"
+#include "../include/cuda_utils.cuh"
+#include "../include/ramp_filter.cuh"
 
 double timeSamples(int i, int N);
-std::vector<double> HilbertTransformImpulseResponse(int N, int whichDirection);
+// std::vector<double> HilbertTransformImpulseResponse(int N, int whichDirection);
 
 namespace filter_cache {
 struct FilterCacheEntry {
+    int device_id = 0;
     cufftHandle fft_plan = 0;
     cufftHandle ifft_plan = 0;
     float* H_filter = nullptr;
-    cufftComplex* cH_filter = nullptr;
+    // cufftComplex* cH_filter = nullptr;
     void clear() {
+        c10::cuda::CUDAGuard guard(device_id);
         if (fft_plan) cufftDestroy(fft_plan);
         if (ifft_plan) cufftDestroy(ifft_plan);
         if (H_filter) c10::cuda::CUDACachingAllocator::raw_delete(H_filter);
-        if (cH_filter) c10::cuda::CUDACachingAllocator::raw_delete(cH_filter);
+        // if (cH_filter) c10::cuda::CUDACachingAllocator::raw_delete(cH_filter);
     }
 };
 static std::unordered_map<std::string, FilterCacheEntry> filter;
@@ -65,22 +61,21 @@ __global__ void multiplyRampFilterKernel(cufftComplex* G, const float* H, int3 N
     G[ind].y *= h;
 }
 
-__global__ void multiplyComplexFilterKernel(cufftComplex* G, const cufftComplex* H, int3 N, float scalar) {
-    const int k = threadIdx.x + blockIdx.x * blockDim.x;
-    const int j = threadIdx.y + blockIdx.y * blockDim.y;
-    const int i = threadIdx.z + blockIdx.z * blockDim.z;
-    if (i >= N.z || j >= N.y || k >= N.x) return;
-    uint64 ind = uint64(i) * uint64(N.y) * N.x + uint64(j) * N.x + k;
-
-    const float hr = H[k].x * scalar;
-    const float hi = H[k].y * scalar;
-    const float realPart = G[ind].x * hr - G[ind].y * hi;
-    const float imagPart = G[ind].x * hi + G[ind].y * hr;
-
-    G[ind].x = realPart;
-    G[ind].y = imagPart;
-}
-#endif
+// __global__ void multiplyComplexFilterKernel(cufftComplex* G, const cufftComplex* H, int3 N, float scalar) {
+//     const int k = threadIdx.x + blockIdx.x * blockDim.x;
+//     const int j = threadIdx.y + blockIdx.y * blockDim.y;
+//     const int i = threadIdx.z + blockIdx.z * blockDim.z;
+//     if (i >= N.z || j >= N.y || k >= N.x) return;
+//     uint64 ind = uint64(i) * uint64(N.y) * N.x + uint64(j) * N.x + k;
+//
+//     const float hr = H[k].x * scalar;
+//     const float hi = H[k].y * scalar;
+//     const float realPart = G[ind].x * hr - G[ind].y * hi;
+//     const float imagPart = G[ind].x * hi + G[ind].y * hr;
+//
+//     G[ind].x = realPart;
+//     G[ind].y = imagPart;
+// }
 
 __global__ void setPaddedDataKernel(float* data_padded, float* data, int3 N, int N_pad, int start_i, int start_j,
                                     int totalTasks, FastDivmod fd_rows, int numExtrapolate, const float4 T,
@@ -176,90 +171,89 @@ __global__ void setFilteredDataKernel(float* data_padded, float* data, int3 N, i
     }
 }
 
-#ifdef __INCLUDE_CUFFT
-cufftComplex* HilbertTransformFrequencyResponse(int N, parameters* params, float scalar, float sampleShift) {
-    cudaError_t cudaStatus = cudaSuccess;
-    std::vector<double> h_d;
-    if (sampleShift == 0.0)
-        h_d = HilbertTransformImpulseResponse(N, 0);
-    else if (sampleShift > 0.0) {
-        h_d = HilbertTransformImpulseResponse(N, 1);
-        params->colShiftFromFilter -= 0.5;
-    } else {
-        h_d = HilbertTransformImpulseResponse(N, -1);
-        params->colShiftFromFilter += 0.5;
-    }
-    float T = params->pixelWidth * params->sod / params->sdd;
-    std::vector<float> h(N);
-    for (int i = 0; i < N; i++) {
-        h[i] = float(h_d[i] * scalar / float(N));
-        if (i != 0 && params->detectorType == parameters::CURVED) {
-            double s = timeSamples(i, N) * T / params->sod;
-            double temp = s / sin(s);
-            h[i] *= temp;
-        }
-    }
-
-    // Make cuFFT Plans
-    cufftHandle forward_plan;
-    if (CUFFT_SUCCESS != cufftPlan1d(&forward_plan, N, CUFFT_R2C, 1)) {
-        fprintf(stderr, "Failed to plan 1d r2c fft");
-        return NULL;
-    }
-
-    float* dev_h = (float*)c10::cuda::CUDACachingAllocator::raw_alloc(N * sizeof(float));
-    if (cudaMemcpy(dev_h, h.data(), N * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
-        fprintf(stderr, "cudaMemcpy(Hilbert filter) failed!\n");
-        c10::cuda::CUDACachingAllocator::raw_delete(dev_h);
-        cufftDestroy(forward_plan);
-        return NULL;
-    }
-
-    // Make data for the result of the FFT
-    int N_over2 = N / 2 + 1;
-    cufftComplex* dev_H = (cufftComplex*)c10::cuda::CUDACachingAllocator::raw_alloc(N_over2 * sizeof(cufftComplex));
-
-    if (cufftExecR2C(forward_plan, (cufftReal*)dev_h, dev_H) != CUFFT_SUCCESS) {
-        printf("cufftExecR2C failed!\n");
-    }
-    if (cudaDeviceSynchronize() != cudaSuccess) {
-        fprintf(stderr, "cudaDeviceSynchronize failed!\n");
-        printf("cudaDeviceSynchronize Error: %s\n", cudaGetErrorString(cudaStatus));
-        cufftDestroy(forward_plan);
-        c10::cuda::CUDACachingAllocator::raw_delete(dev_h);
-        c10::cuda::CUDACachingAllocator::raw_delete(dev_H);
-        return NULL;
-    }
-
-    // get result
-    cufftComplex* H_Hilb = new cufftComplex[N_over2];
-    if (cudaMemcpy(H_Hilb, dev_H, N_over2 * sizeof(cufftComplex), cudaMemcpyDeviceToHost) != cudaSuccess) {
-        fprintf(stderr, "cudaMemcpy failed!\n");
-        printf("cudaMemcpy Error: %s\n", cudaGetErrorString(cudaStatus));
-        delete[] H_Hilb;
-        cufftDestroy(forward_plan);
-        c10::cuda::CUDACachingAllocator::raw_delete(dev_h);
-        c10::cuda::CUDACachingAllocator::raw_delete(dev_H);
-        return NULL;
-    }
-
-    float theExponent = 1.0;
-    if (params->FBPlowpass >= 2.0) {
-        theExponent = 1.0 / (1.0 - log2(1.0 + cos(PI / params->FBPlowpass)));
-        for (int i = 0; i < N_over2; i++) {
-            float omega = float(i) * PI / N;
-            float theWeight = pow(std::max(0.0, (double)cos(omega)), 2.0 * theExponent);
-
-            H_Hilb[i].x *= theWeight;
-            H_Hilb[i].y *= theWeight;
-        }
-    }
-    cufftDestroy(forward_plan);
-    c10::cuda::CUDACachingAllocator::raw_delete(dev_h);
-    c10::cuda::CUDACachingAllocator::raw_delete(dev_H);
-
-    return H_Hilb;
-}
+// cufftComplex* HilbertTransformFrequencyResponse(int N, parameters* params, float scalar, float sampleShift) {
+//     cudaError_t cudaStatus = cudaSuccess;
+//     std::vector<double> h_d;
+//     if (sampleShift == 0.0)
+//         h_d = HilbertTransformImpulseResponse(N, 0);
+//     else if (sampleShift > 0.0) {
+//         h_d = HilbertTransformImpulseResponse(N, 1);
+//         params->colShiftFromFilter -= 0.5;
+//     } else {
+//         h_d = HilbertTransformImpulseResponse(N, -1);
+//         params->colShiftFromFilter += 0.5;
+//     }
+//     float T = params->pixelWidth * params->sod / params->sdd;
+//     std::vector<float> h(N);
+//     for (int i = 0; i < N; i++) {
+//         h[i] = float(h_d[i] * scalar / float(N));
+//         if (i != 0 && params->detectorType == parameters::CURVED) {
+//             double s = timeSamples(i, N) * T / params->sod;
+//             double temp = s / sin(s);
+//             h[i] *= temp;
+//         }
+//     }
+//
+//     // Make cuFFT Plans
+//     cufftHandle forward_plan;
+//     if (CUFFT_SUCCESS != cufftPlan1d(&forward_plan, N, CUFFT_R2C, 1)) {
+//         fprintf(stderr, "Failed to plan 1d r2c fft");
+//         return NULL;
+//     }
+//
+//     float* dev_h = (float*)c10::cuda::CUDACachingAllocator::raw_alloc(N * sizeof(float));
+//     if (cudaMemcpy(dev_h, h.data(), N * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+//         fprintf(stderr, "cudaMemcpy(Hilbert filter) failed!\n");
+//         c10::cuda::CUDACachingAllocator::raw_delete(dev_h);
+//         cufftDestroy(forward_plan);
+//         return NULL;
+//     }
+//
+//     // Make data for the result of the FFT
+//     int N_over2 = N / 2 + 1;
+//     cufftComplex* dev_H = (cufftComplex*)c10::cuda::CUDACachingAllocator::raw_alloc(N_over2 * sizeof(cufftComplex));
+//
+//     if (cufftExecR2C(forward_plan, (cufftReal*)dev_h, dev_H) != CUFFT_SUCCESS) {
+//         printf("cufftExecR2C failed!\n");
+//     }
+//     if (cudaDeviceSynchronize() != cudaSuccess) {
+//         fprintf(stderr, "cudaDeviceSynchronize failed!\n");
+//         printf("cudaDeviceSynchronize Error: %s\n", cudaGetErrorString(cudaStatus));
+//         cufftDestroy(forward_plan);
+//         c10::cuda::CUDACachingAllocator::raw_delete(dev_h);
+//         c10::cuda::CUDACachingAllocator::raw_delete(dev_H);
+//         return NULL;
+//     }
+//
+//     // get result
+//     cufftComplex* H_Hilb = new cufftComplex[N_over2];
+//     if (cudaMemcpy(H_Hilb, dev_H, N_over2 * sizeof(cufftComplex), cudaMemcpyDeviceToHost) != cudaSuccess) {
+//         fprintf(stderr, "cudaMemcpy failed!\n");
+//         printf("cudaMemcpy Error: %s\n", cudaGetErrorString(cudaStatus));
+//         delete[] H_Hilb;
+//         cufftDestroy(forward_plan);
+//         c10::cuda::CUDACachingAllocator::raw_delete(dev_h);
+//         c10::cuda::CUDACachingAllocator::raw_delete(dev_H);
+//         return NULL;
+//     }
+//
+//     float theExponent = 1.0;
+//     if (params->FBPlowpass >= 2.0) {
+//         theExponent = 1.0 / (1.0 - log2(1.0 + cos(PI / params->FBPlowpass)));
+//         for (int i = 0; i < N_over2; i++) {
+//             float omega = float(i) * PI / N;
+//             float theWeight = pow(std::max(0.0, (double)cos(omega)), 2.0 * theExponent);
+//
+//             H_Hilb[i].x *= theWeight;
+//             H_Hilb[i].y *= theWeight;
+//         }
+//     }
+//     cufftDestroy(forward_plan);
+//     c10::cuda::CUDACachingAllocator::raw_delete(dev_h);
+//     c10::cuda::CUDACachingAllocator::raw_delete(dev_H);
+//
+//     return H_Hilb;
+// }
 
 float* rampFilterFrequencyResponseMagnitude(int N, parameters* params, float scalar) {
     cudaError_t cudaStatus = cudaSuccess;
@@ -285,11 +279,15 @@ float* rampFilterFrequencyResponseMagnitude(int N, parameters* params, float sca
     cufftComplex* dev_H = (cufftComplex*)c10::cuda::CUDACachingAllocator::raw_alloc(N_over2 * sizeof(cufftComplex));
 
     if (cufftExecR2C(forward_plan, (cufftReal*)dev_h, dev_H) != CUFFT_SUCCESS) {
-        printf("cufftExecR2C failed!\n");
+        fprintf(stderr, "cufftExecR2C failed!\n");
+        cufftDestroy(forward_plan);
+        c10::cuda::CUDACachingAllocator::raw_delete(dev_h);
+        c10::cuda::CUDACachingAllocator::raw_delete(dev_H);
+        return NULL;
     }
-    if (cudaDeviceSynchronize() != cudaSuccess) {
-        fprintf(stderr, "cudaDeviceSynchronize failed!\n");
-        printf("cudaDeviceSynchronize Error: %s\n", cudaGetErrorString(cudaStatus));
+    cudaStatus = cudaDeviceSynchronize();
+    if (cudaStatus != cudaSuccess) {
+        fprintf(stderr, "cudaDeviceSynchronize failed: %s\n", cudaGetErrorString(cudaStatus));
         cufftDestroy(forward_plan);
         c10::cuda::CUDACachingAllocator::raw_delete(dev_h);
         c10::cuda::CUDACachingAllocator::raw_delete(dev_H);
@@ -298,9 +296,9 @@ float* rampFilterFrequencyResponseMagnitude(int N, parameters* params, float sca
 
     // get result
     std::vector<cufftComplex> H_ramp(N_over2);
-    if (cudaMemcpy(H_ramp.data(), dev_H, N_over2 * sizeof(cufftComplex), cudaMemcpyDeviceToHost) != cudaSuccess) {
-        fprintf(stderr, "cudaMemcpy failed!\n");
-        printf("cudaMemcpy Error: %s\n", cudaGetErrorString(cudaStatus));
+    cudaStatus = cudaMemcpy(H_ramp.data(), dev_H, N_over2 * sizeof(cufftComplex), cudaMemcpyDeviceToHost);
+    if (cudaStatus != cudaSuccess) {
+        fprintf(stderr, "cudaMemcpy failed: %s\n", cudaGetErrorString(cudaStatus));
         cufftDestroy(forward_plan);
         c10::cuda::CUDACachingAllocator::raw_delete(dev_h);
         c10::cuda::CUDACachingAllocator::raw_delete(dev_H);
@@ -346,8 +344,10 @@ bool conv1D(float*& g, parameters* params, float scalar, int which, float sample
     int numChunks = int(ceil(float(numTotalTasks) / float(N_batch)));
 
     // Cache lookup (shape-determining & geometric params only; scalar is applied in multiply kernel)
+    int dev_id = 0;
+    cudaGetDevice(&dev_id);
     char key_buf[256];
-    snprintf(key_buf, sizeof(key_buf), "fbp_%d_%d_B%llu_%d_%d_%d_%a_%a_%a_%a_%a_%a", which, N_H,
+    snprintf(key_buf, sizeof(key_buf), "fbp_d%d_%d_%d_B%llu_%d_%d_%d_%a_%a_%a_%a_%a_%a", dev_id, which, N_H,
              (unsigned long long)N_batch, params->geometry, params->detectorType, params->rampID, params->pixelWidth,
              params->sod, params->sdd, params->FBPlowpass, params->muCoeff, sampleShift);
     std::string key(key_buf);
@@ -355,60 +355,73 @@ bool conv1D(float*& g, parameters* params, float scalar, int which, float sample
     cufftHandle fft_plan;
     cufftHandle ifft_plan;
     float* H_filter = 0;
-    cufftComplex* cH_filter = 0;
+    // cufftComplex* cH_filter = 0;
 
-    filter_cache::mutex.lock();
-    if (filter_cache::filter.find(key) != filter_cache::filter.end()) {
-        auto& entry = filter_cache::filter[key];
-        fft_plan = entry.fft_plan;
-        ifft_plan = entry.ifft_plan;
-        H_filter = entry.H_filter;
-        cH_filter = entry.cH_filter;
-    } else {
-        if (CUFFT_SUCCESS != cufftPlan1d(&fft_plan, N_H, CUFFT_R2C, N_batch)) {
-            fprintf(stderr, "Failed to plan 1d r2c fft (size %d, batch %llu)\n", N_H, (unsigned long long)N_batch);
-            filter_cache::mutex.unlock();
-            return false;
-        }
-        if (CUFFT_SUCCESS != cufftPlan1d(&ifft_plan, N_H, CUFFT_C2R, N_batch)) {
-            fprintf(stderr, "Failed to plan 1d c2r ifft (size %d, batch %llu)\n", N_H, (unsigned long long)N_batch);
-            filter_cache::mutex.unlock();
-            return false;
-        }
-        float* H_real = NULL;
-        cufftComplex* H_comp = NULL;
-        if (which == 0)
-            H_real = rampFilterFrequencyResponseMagnitude(N_H, params, 1.0f);
-        else
-            H_comp = HilbertTransformFrequencyResponse(N_H, params, 1.0f, sampleShift);
+    {
+        std::lock_guard<std::mutex> lock(filter_cache::mutex);
+        auto it = filter_cache::filter.find(key);
+        if (it != filter_cache::filter.end()) {
+            auto& entry = it->second;
+            fft_plan = entry.fft_plan;
+            ifft_plan = entry.ifft_plan;
+            H_filter = entry.H_filter;
+            // cH_filter = entry.cH_filter;
+        } else {
+            if (CUFFT_SUCCESS != cufftPlan1d(&fft_plan, N_H, CUFFT_R2C, N_batch)) {
+                fprintf(stderr, "Failed to plan 1d r2c fft (size %d, batch %llu)\n", N_H, (unsigned long long)N_batch);
+                return false;
+            }
+            if (CUFFT_SUCCESS != cufftPlan1d(&ifft_plan, N_H, CUFFT_C2R, N_batch)) {
+                fprintf(stderr, "Failed to plan 1d c2r ifft (size %d, batch %llu)\n", N_H, (unsigned long long)N_batch);
+                cufftDestroy(fft_plan);
+                return false;
+            }
+            float* H_real = NULL;
+            // cufftComplex* H_comp = NULL;
+            if (which == 0) H_real = rampFilterFrequencyResponseMagnitude(N_H, params, 1.0f);
+            // else H_comp = HilbertTransformFrequencyResponse(N_H, params, 1.0f, sampleShift);
 
-        if (H_real != NULL) {
-            H_filter = (float*)c10::cuda::CUDACachingAllocator::raw_alloc(N_H_over2 * sizeof(float));
-            cudaMemcpy(H_filter, H_real, N_H_over2 * sizeof(float), cudaMemcpyHostToDevice);
-            delete[] H_real;
-        } else if (H_comp != NULL) {
-            cH_filter = (cufftComplex*)c10::cuda::CUDACachingAllocator::raw_alloc(N_H_over2 * sizeof(cufftComplex));
-            cudaMemcpy(cH_filter, H_comp, N_H_over2 * sizeof(cufftComplex), cudaMemcpyHostToDevice);
-            delete[] H_comp;
-        }
+            if (H_real != NULL) {
+                H_filter = (float*)c10::cuda::CUDACachingAllocator::raw_alloc(N_H_over2 * sizeof(float));
+                cudaError_t copyStatus = cudaMemcpy(H_filter, H_real, N_H_over2 * sizeof(float), cudaMemcpyHostToDevice);
+                delete[] H_real;
+                if (copyStatus != cudaSuccess) {
+                    fprintf(stderr, "cudaMemcpy(H_filter) failed: %s\n", cudaGetErrorString(copyStatus));
+                    c10::cuda::CUDACachingAllocator::raw_delete(H_filter);
+                    cufftDestroy(fft_plan);
+                    cufftDestroy(ifft_plan);
+                    return false;
+                }
+            } else {
+                fprintf(stderr, "Failed to build frequency response filter (which=%d)\n", which);
+                cufftDestroy(fft_plan);
+                cufftDestroy(ifft_plan);
+                return false;
+            }
+            // else if (H_comp != NULL) {
+            //     cH_filter = (cufftComplex*)c10::cuda::CUDACachingAllocator::raw_alloc(N_H_over2 * sizeof(cufftComplex));
+            //     cudaMemcpy(cH_filter, H_comp, N_H_over2 * sizeof(cufftComplex), cudaMemcpyHostToDevice);
+            //     delete[] H_comp;
+            // }
 
-        filter_cache::FilterCacheEntry entry;
-        entry.fft_plan = fft_plan;
-        entry.ifft_plan = ifft_plan;
-        entry.H_filter = H_filter;
-        entry.cH_filter = cH_filter;
-        filter_cache::filter[key] = entry;
-        filter_cache::order.push_back(key);
-        // FIFO Cache
-        if (filter_cache::order.size() > filter_cache::MAX_CACHE_SIZE) {
-            filter_cache::filter.extract(filter_cache::order.front()).mapped().clear();
-            filter_cache::order.pop_front();
+            filter_cache::FilterCacheEntry entry;
+            entry.device_id = dev_id;
+            entry.fft_plan = fft_plan;
+            entry.ifft_plan = ifft_plan;
+            entry.H_filter = H_filter;
+            // entry.cH_filter = cH_filter;
+            filter_cache::filter[key] = entry;
+            filter_cache::order.push_back(key);
+            // FIFO Cache
+            if (filter_cache::order.size() > filter_cache::MAX_CACHE_SIZE) {
+                filter_cache::filter.extract(filter_cache::order.front()).mapped().clear();
+                filter_cache::order.pop_front();
+            }
         }
     }
-    filter_cache::mutex.unlock();
 
     float helicalPitch = params->helicalPitch;
-    if (cH_filter == NULL || params->numRows == 1) helicalPitch = 0.0;
+    // if (cH_filter == NULL || params->numRows == 1) helicalPitch = 0.0;
     helicalPitch = 0.0;
 
     // Allocate data for results using PyTorch caching allocator
@@ -445,19 +458,24 @@ bool conv1D(float*& g, parameters* params, float scalar, int which, float sample
 
             // FFT
             if (cufftExecR2C(fft_plan, (cufftReal*)g_pad, G_filtered) != CUFFT_SUCCESS) {
-                printf("cufftExecR2C failed!\n");
+                fprintf(stderr, "cufftExecR2C failed!\n");
+                retVal = false;
+                break;
             }
             // Multiply Filter
             if (H_filter != 0)
                 multiplyRampFilterKernel<<<dimGrid_viewChunk, dimBlock_viewChunk>>>(G_filtered, H_filter, dataSize,
                                                                                     scalar);
-            else if (cH_filter != 0)
-                multiplyComplexFilterKernel<<<dimGrid_viewChunk, dimBlock_viewChunk>>>(G_filtered, cH_filter, dataSize,
-                                                                                       scalar);
+            // else if (cH_filter != 0)
+            //     multiplyComplexFilterKernel<<<dimGrid_viewChunk, dimBlock_viewChunk>>>(G_filtered, cH_filter,
+            //     dataSize,
+            //                                                                            scalar);
 
             // IFFT
             if (cufftExecC2R(ifft_plan, (cufftComplex*)G_filtered, (cufftReal*)g_pad) != CUFFT_SUCCESS) {
-                printf("cufftExecC2R failed!\n");
+                fprintf(stderr, "cufftExecC2R failed!\n");
+                retVal = false;
+                break;
             }
 
             dim3 dimGrid_setFiltered((origSize.z + dimBlock_set.x - 1) / dimBlock_set.x,
@@ -473,13 +491,12 @@ bool conv1D(float*& g, parameters* params, float scalar, int which, float sample
 
     return retVal;
 }
-#endif
 
 bool rampFilter1D(float*& g, parameters* params, float scalar) { return conv1D(g, params, scalar, 0); }
 
-bool Hilbert1D(float*& g, parameters* params, float scalar, float sampleShift) {
-    return conv1D(g, params, scalar, 1, sampleShift);
-}
+// bool Hilbert1D(float*& g, parameters* params, float scalar, float sampleShift) {
+//     return conv1D(g, params, scalar, 1, sampleShift);
+// }
 
 double timeSamples(int i, int N) {
     if (i < N / 2)
@@ -568,27 +585,27 @@ std::vector<double> rampImpulseResponse(int N, double T, parameters* params) {
     return h;
 }
 
-std::vector<double> HilbertTransformImpulseResponse(int N, int whichDirection) {
-    double shifter = 0.0;
-    if (whichDirection < 0)
-        shifter = -0.5;
-    else if (whichDirection > 0)
-        shifter = 0.5;
-
-    std::vector<double> h(N);
-    for (int i = 0; i < N; i++) {
-        double s = timeSamples(i, N) + shifter;
-        if (shifter != 0.0)
-            h[i] = 1.0 / (PI * s);
-        else {
-            if (i % 2 == 0)
-                h[i] = 0.0;
-            else
-                h[i] = 2.0 / (PI * s);
-        }
-    }
-    return h;
-}
+// std::vector<double> HilbertTransformImpulseResponse(int N, int whichDirection) {
+//     double shifter = 0.0;
+//     if (whichDirection < 0)
+//         shifter = -0.5;
+//     else if (whichDirection > 0)
+//         shifter = 0.5;
+//
+//     std::vector<double> h(N);
+//     for (int i = 0; i < N; i++) {
+//         double s = timeSamples(i, N) + shifter;
+//         if (shifter != 0.0)
+//             h[i] = 1.0 / (PI * s);
+//         else {
+//             if (i % 2 == 0)
+//                 h[i] = 0.0;
+//             else
+//                 h[i] = 2.0 / (PI * s);
+//         }
+//     }
+//     return h;
+// }
 
 std::vector<float> rampImpulseResponse_modified(int N, parameters* params) {
     float T = params->pixelWidth;
@@ -675,6 +692,39 @@ float* zeroPadForOffsetScan_GPU(const float* g, parameters* params, int& N_add, 
     zeroPadForOffsetScanKernel<<<dimGrid, dimBlock>>>(g_pad, g, params->numAngles, params->numRows, params->numCols,
                                                       N_add, padOnLeft);
     return g_pad;
+}
+
+__global__ void cropFromOffsetScanKernel(float* g_out, const float* g_pad, int numAngles, int numRows, int numCols,
+                                         int N_add, bool padOnLeft) {
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    const int j = blockIdx.y * blockDim.y + threadIdx.y;
+    const int i = blockIdx.z * blockDim.z + threadIdx.z;
+    if (i >= numAngles || j >= numRows || k >= numCols) return;
+
+    const int numColsPad = numCols + N_add;
+    const uint64 row_in = (uint64(i) * numRows + j) * numColsPad;
+    const uint64 row_out = (uint64(i) * numRows + j) * numCols;
+    const int src_k = padOnLeft ? (k + N_add) : k;
+    g_out[row_out + k] = g_pad[row_in + src_k];
+}
+
+float* allocOffsetScanPad_GPU(parameters* params, int& N_add, bool& padOnLeft) {
+    N_add = zeroPadForOffsetScanCols(params, padOnLeft);
+    if (N_add <= 0) return NULL;
+
+    const int numColsPad = params->numCols + N_add;
+    const size_t nbytes = size_t(params->numAngles) * params->numRows * numColsPad * sizeof(float);
+    return (float*)c10::cuda::CUDACachingAllocator::raw_alloc(nbytes);
+}
+
+void cropFromOffsetScan_GPU(float* g_out, const float* g_pad, parameters* params, int N_add, bool padOnLeft) {
+    if (g_out == NULL || g_pad == NULL || N_add <= 0) return;
+
+    dim3 dimBlock(32, 8, 1);
+    dim3 dimGrid((params->numCols + dimBlock.x - 1) / dimBlock.x, (params->numRows + dimBlock.y - 1) / dimBlock.y,
+                 params->numAngles);
+    cropFromOffsetScanKernel<<<dimGrid, dimBlock>>>(g_out, g_pad, params->numAngles, params->numRows, params->numCols,
+                                                    N_add, padOnLeft);
 }
 
 void freeOffsetScanPad(float* g_pad) {

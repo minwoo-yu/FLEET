@@ -27,8 +27,7 @@
  */
 
 bool applyPreRampFilterWeights(float* g, parameters* params);
-// bool applyPostRampFilterWeights(float* g, parameters* params);
-bool applyViewDependentPolarWeights(float* g, parameters* params, float* w, bool doInverse);
+// bool applyViewDependentPolarWeights(float* g, parameters* params, float* w, bool doInverse);
 
 /**
  * Returns true if unweighted / adjoint backprojection requires detector-domain

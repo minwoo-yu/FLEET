@@ -27,7 +27,7 @@ parameters::parameters() {
 }
 
 void parameters::initialize() {
-    doExtrapolation = true;
+    doExtrapolation = false;
     rampID = 12;
     FBPlowpass = 1.0;
     colShiftFromFilter = 0.0;
@@ -53,7 +53,7 @@ void parameters::initialize() {
     helicalPitch = 0.0;
     z_source_offset = 0.0;
     // helicalFBPWeight = 0.7;
-    accurately = PI * 0.5;
+    accurately = 0.0;
     normalizeConeAndFanCoordinateFunctions = false;
     muCoeff = 0.0;
     rFOVspecified = 0.0;
@@ -77,7 +77,7 @@ parameters::parameters(const parameters& other) {
     assign(other);
 }
 
-parameters::~parameters() { clearAll(); }
+parameters::~parameters() { phis = NULL; }
 
 parameters& parameters::operator=(const parameters& other) {
     if (this != &other) this->assign(other);
@@ -85,7 +85,7 @@ parameters& parameters::operator=(const parameters& other) {
 }
 
 void parameters::assign(const parameters& other) {
-    this->clearAll();
+    this->phis = NULL;
 
     this->doExtrapolation = other.doExtrapolation;
     this->rampID = other.rampID;
@@ -113,7 +113,6 @@ void parameters::assign(const parameters& other) {
     this->helicalPitch = other.helicalPitch;
     this->z_source_offset = other.z_source_offset;
     this->accurately = other.accurately;
-    this->helicalFBPWeight = other.helicalFBPWeight;
     this->numZ = other.numZ;
     this->numY = other.numY;
     this->numX = other.numX;
@@ -225,52 +224,68 @@ bool parameters::volumeDefined(bool doPrint) {
     }
 }
 
-void parameters::clearAll() { phis = NULL; }
+std::string parameters::summary() {
+    std::string out;
+    char buf[256];
+    auto append = [&](const char* fmt, auto... args) {
+        int n = snprintf(buf, sizeof(buf), fmt, args...);
+        if (n > 0) out.append(buf, std::min<size_t>(n, sizeof(buf) - 1));
+    };
 
-void parameters::printAll() {
-    printf("\n");
-
-    if (geometry == CONE) {
-        if (detectorType == CURVED)
-            printf("======== CT Cone-Beam Geometry (curved detector) ========\n");
-        else
-            printf("======== CT Cone-Beam Geometry ========\n");
-    } else if (geometry == PARALLEL)
-        printf("======== CT Parallel-Beam Geometry ========\n");
+    const char* det_str = (detectorType == CURVED) ? "curved" : "flat";
+    if (geometry == CONE)
+        append("======== CT Cone-Beam Geometry (%s) ========\n", det_str);
     else if (geometry == FAN)
-        printf("======== CT Fan-Beam Geometry ========\n");
+        append("======== CT Fan-Beam Geometry (%s) ========\n", det_str);
+    else if (geometry == PARALLEL)
+        out += "======== CT Parallel-Beam Geometry ========\n";
+    else
+        out += "======== CT Geometry (undefined) ========\n";
 
-    printf("number of detector elements (rows, cols): %d x %d\n", numRows, numCols);
-    if (phis != NULL && numAngles >= 2) {
-        if (T_phi() < 0.0)
-            printf("angular range: -%f degrees\n", angularRange);
-        else
-            printf("angular range: %f degrees\n", angularRange);
+    append("Projection (angles, rows, cols): %d x %d x %d\n", numAngles, numRows, numCols);
+    if (numAngles >= 2 && angularRange > 0.0f) {
+        constexpr float rad2deg = 180.0f / float(PI);
+        const float step_deg = T_phi() * rad2deg;
+        const float range_deg = ((step_deg < 0.0f) ? -angularRange : angularRange) * rad2deg;
+        append("Angular range: %.2f deg (%.2f -> %.2f deg, step %.4g deg)\n", range_deg, phi_start * rad2deg,
+               phi_end * rad2deg, step_deg);
     }
-    printf("detector pixel size: %f mm x %f mm\n", pixelHeight, pixelWidth);
-    printf("center detector pixel: %f, %f\n", centerRow, centerCol);
+    append("Detector pixel (row, col): %g x %g mm  |  center: (%g, %g)\n", pixelHeight, pixelWidth, centerRow,
+           centerCol);
     if (geometry == CONE || geometry == FAN) {
-        printf("sod = %f mm\n", sod);
-        printf("sdd = %f mm\n", sdd);
-        if (tau != 0.0) printf("tau = %f mm\n", tau);
+        append("SOD / SDD: %g / %g mm", sod, sdd);
+        if (numCols > 0 && pixelWidth > 0.0f && sod > 0.0f && sdd > 0.0f) append("  |  rFOV: %.2f mm", rFOV());
+        if (tau != 0.0f) append("  |  tau: %g mm", tau);
+        out += "\n";
+    } else if (geometry == PARALLEL && numCols > 0 && pixelWidth > 0.0f) {
+        append("rFOV: %.2f mm\n", rFOV());
     }
-    printf("\n");
 
-    printf("======== CT Volume ========\n");
-    printf("number of voxels (z, y, x): %d x %d x %d\n", numZ, numY, numX);
-    printf("voxel size (z, y, x): %f mm x %f mm x %f mm\n", voxelHeight, voxelWidth, voxelWidth);
-    if (offsetX != 0.0 || offsetY != 0.0 || offsetZ != 0.0)
-        printf("volume offset (z, y, x): %f mm, %f mm, %f mm\n", offsetZ, offsetY, offsetX);
-    printf("FOV: [%f, %f] x [%f, %f] x [%f, %f]\n", x_0() - 0.5 * voxelWidth,
-           (numX - 1) * voxelWidth + x_0() + 0.5 * voxelWidth, y_0() - 0.5 * voxelWidth,
-           (numY - 1) * voxelWidth + y_0() + 0.5 * voxelWidth, z_0() - 0.5 * voxelHeight,
-           (numZ - 1) * voxelHeight + z_0() + 0.5 * voxelHeight);
-    printf("\n");
+    out += "\n======== CT Volume ========\n";
+    append("Voxels (z, y, x): %d x %d x %d\n", numZ, numY, numX);
+    append("Voxel size (z, y, x): %g x %g x %g mm\n", voxelHeight, voxelWidth, voxelWidth);
+    if (offsetX != 0.0f || offsetY != 0.0f || offsetZ != 0.0f)
+        append("Volume offset (z, y, x): %g, %g, %g mm\n", offsetZ, offsetY, offsetX);
+    if (numZ > 0 && numY > 0 && numX > 0) {
+        append("FOV (z, y, x): [%g, %g] x [%g, %g] x [%g, %g] mm\n", z_0() - 0.5f * voxelHeight,
+               (numZ - 1) * voxelHeight + z_0() + 0.5f * voxelHeight, y_0() - 0.5f * voxelWidth,
+               (numY - 1) * voxelWidth + y_0() + 0.5f * voxelWidth, x_0() - 0.5f * voxelWidth,
+               (numX - 1) * voxelWidth + x_0() + 0.5f * voxelWidth);
+    }
 
-    printf("======== Processing Settings ========\n");
-    printf("GPU processing on device 0\n");
-
-    printf("\n");
+    out += "\n======== Reconstruction Settings ========\n";
+    append("Projector: %s", (engineType == SF) ? "SF" : "VD");
+    if (geometry == CONE && engineType == SF) {
+        if (accurately <= 0.0f)
+            out += "  |  accuracy: 0 rad (exact 3-tap)";
+        else if (accurately >= float(PI * 0.5) - 1e-4f)
+            append("  |  accuracy: %.4g rad (fast 2-tap)", accurately);
+        else
+            append("  |  accuracy: %.4g rad (%.1f deg)", accurately, accurately * (180.0f / float(PI)));
+    }
+    out += "\n";
+    append("offsetScan: %s  |  doExtrapolation: %s", offsetScan ? "true" : "false", doExtrapolation ? "true" : "false");
+    return out;
 }
 
 float parameters::u_0() { return col(0); }
@@ -285,8 +300,6 @@ float parameters::col(int i) {
     else
         return (i - (centerCol + colShiftFromFilter)) * pixelWidth;
 }
-
-float parameters::row(int i) { return (i - (centerRow + rowShiftFromFilter)) * pixelHeight; }
 
 float parameters::u(int i, int iphi) {
     if (detectorType == CURVED)
@@ -306,13 +319,6 @@ float parameters::u_inv(float val) {
         return (val - u_0()) / pixelWidth;
 }
 
-float parameters::v(int i, int iphi) {
-    if (normalizeConeAndFanCoordinateFunctions == true && (geometry == CONE || geometry == FAN))
-        return row(i) / sdd;
-    else
-        return row(i);
-}
-
 float parameters::x_0() { return offsetX - 0.5 * float(numX - 1) * voxelWidth; }
 
 float parameters::y_0() { return offsetY - 0.5 * float(numY - 1) * voxelWidth; }
@@ -326,5 +332,3 @@ float parameters::z_0() {
 }
 
 uint64 parameters::projectionData_numberOfElements() { return uint64(numAngles) * uint64(numRows) * uint64(numCols); }
-
-uint64 parameters::volumeData_numberOfElements() { return uint64(numX) * uint64(numY) * uint64(numZ); }

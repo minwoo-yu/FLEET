@@ -18,7 +18,7 @@
 /**
  * These functions assume projection (g) and volume (f) are already on GPU.
  */
-bool project_operator(float* g, float* f, parameters* params, bool accum = false);
-bool backproject_operator(float* g, float* f, parameters* params, bool doWeight = false, bool accum = false);
+bool project_operator(float* g, float* f, parameters* params, bool doWeight = false);
+bool backproject_operator(float* g, float* f, parameters* params, bool doWeight = false);
 
 #endif

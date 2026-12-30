@@ -28,7 +28,7 @@ except ImportError:
     from torch.utils.cpp_extension import load
     sources = [os.path.join(script_dir, "src", f) for f in [
         "fleet.cpp", "fleet_fbp.cpp", "fleet_filtering.cpp", "fleet_backproj.cpp", "fleet_project.cpp",
-        "filtered_backprojection.cpp", "projectors.cpp", "parameters.cpp", "cpu_utils.cpp",
+        "filtered_backprojection.cpp", "parameters.cpp", "cpu_utils.cpp",
         "operators.cu", "backprojectors_VD.cu", "backprojectors_SF.cu", "projectors_SF.cu",
         "ramp_filter.cu", "ray_weighting.cu", "cuda_utils.cu"
     ]]
@@ -44,7 +44,7 @@ except ImportError:
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Benchmark FBP Reconstruction: FLEET vs LEAP (3D Conebeam & 2D Fanbeam)")
-    parser.add_argument("--num-runs", "-n", type=int, default=5, help="Number of benchmark iterations (default: 20)")
+    parser.add_argument("--num-runs", "-n", type=int, default=5, help="Number of benchmark iterations (default: 5)")
     parser.add_argument("--warmup", "-w", type=int, default=2, help="Number of warmup iterations (default: 2)")
     parser.add_argument("--numX", type=int, default=512, help="Volume X dimension (default: 512)")
     parser.add_argument("--numY", type=int, default=512, help="Volume Y dimension (default: 512)")
@@ -128,7 +128,7 @@ def main():
     fleet_3d.set_volume(numZ, numY, numX, voxelHeight, voxelWidth, 0.0, 0.0, 0.0)
     fleet_3d.set_angles(phis - np.pi / 2)
     fleet_3d.set_projector("SF")
-    fleet_3d.set_accuracy(1)
+    fleet_3d.set_accuracy(0.0)
 
     # 2D FLEET Projector (Center row slice)
     fleet_2d = fleet.Projector()
@@ -136,7 +136,7 @@ def main():
     fleet_2d.set_volume(numRows, numY, numX, voxelHeight, voxelWidth, 0.0, 0.0, 0.0)
     fleet_2d.set_angles(phis - np.pi / 2)
     fleet_2d.set_projector("SF")
-    fleet_2d.set_accuracy(1)
+    fleet_2d.set_accuracy(0.0)
 
     # 2D LEAP Projector
     leap_2d = leapctype.tomographicModels()
@@ -146,28 +146,30 @@ def main():
 
     def bench(desc, fn, runs, data=None):
         times = []
-        for _ in tqdm(range(runs), desc=desc):
-            x = data.clone() if data is not None else None
-            torch.cuda.synchronize()
-            start = time.perf_counter()
-            fn(x) if x is not None else fn()
-            torch.cuda.synchronize()
-            times.append((time.perf_counter() - start) * 1000.0)
+        with torch.no_grad():
+            for _ in tqdm(range(runs), desc=desc):
+                x = data.clone() if data is not None else None
+                torch.cuda.synchronize()
+                start = time.perf_counter()
+                fn(x) if x is not None else fn()
+                torch.cuda.synchronize()
+                times.append((time.perf_counter() - start) * 1000.0)
         return float(np.mean(times))
 
     # 5. Warmup
     if args.warmup > 0:
         t_start = time.perf_counter()
         print(f"Running {args.warmup} warmup iterations...")
-        for _ in range(args.warmup):
-            _ = fleet_3d.fbp(projection_3d.clone())
-            _ = leap_3d.fbp(projection_3d.clone())
-            _ = fleet_2d.fbp(projection_2d.clone())
-            _ = leap_2d.fbp(projection_2d.clone())
-            _ = fleet_3d.project(phantom_3d)
-            _ = leap_3d.project(projection_3d, phantom_3d)
-            _ = fleet_2d.project(phantom_2d)
-            _ = leap_2d.project(projection_2d, phantom_2d)
+        with torch.no_grad():
+            for _ in range(args.warmup):
+                _ = fleet_3d.fbp(projection_3d.clone())
+                _ = leap_3d.fbp(projection_3d.clone())
+                _ = fleet_2d.fbp(projection_2d.clone())
+                _ = leap_2d.fbp(projection_2d.clone())
+                _ = fleet_3d.project(phantom_3d)
+                _ = leap_3d.project(projection_3d, phantom_3d)
+                _ = fleet_2d.project(phantom_2d)
+                _ = leap_2d.project(projection_2d, phantom_2d)
         torch.cuda.synchronize()
         print(f"-> Warmup complete in {time.perf_counter() - t_start:.3f} s.")
         print("-" * 75)
@@ -193,15 +195,15 @@ def main():
     ]
 
     print("\n" + "=" * 75)
+    rows = [["name", "short_title", "geometry", "fleet_ms", "leap_ms", "fleet_fps", "leap_fps", "speedup"]]
+    for name, short_title, geom_txt, fleet_avg, leap_avg in results:
+        fleet_fps = 1000.0 / fleet_avg if fleet_avg > 0 else 0
+        leap_fps = 1000.0 / leap_avg if leap_avg > 0 else 0
+        speedup = leap_avg / fleet_avg if fleet_avg > 0 else 0
+        rows.append([name, short_title, geom_txt, f"{fleet_avg:.4f}", f"{leap_avg:.4f}", f"{fleet_fps:.4f}", f"{leap_fps:.4f}", f"{speedup:.4f}"])
+        print(f"{name:16s} -> FLEET: {fleet_avg:.2f} ms ({fleet_fps:.2f} FPS) | LEAP: {leap_avg:.2f} ms ({leap_fps:.2f} FPS) | Speedup: {speedup:.2f}x")
     with open(args.output, "w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        writer.writerow(["name", "short_title", "geometry", "fleet_ms", "leap_ms", "fleet_fps", "leap_fps", "speedup"])
-        for name, short_title, geom_txt, fleet_avg, leap_avg in results:
-            fleet_fps = 1000.0 / fleet_avg if fleet_avg > 0 else 0
-            leap_fps = 1000.0 / leap_avg if leap_avg > 0 else 0
-            speedup = leap_avg / fleet_avg if fleet_avg > 0 else 0
-            writer.writerow([name, short_title, geom_txt, f"{fleet_avg:.4f}", f"{leap_avg:.4f}", f"{fleet_fps:.4f}", f"{leap_fps:.4f}", f"{speedup:.4f}"])
-            print(f"{name:16s} -> FLEET: {fleet_avg:.2f} ms ({fleet_fps:.2f} FPS) | LEAP: {leap_avg:.2f} ms ({leap_fps:.2f} FPS) | Speedup: {speedup:.2f}x")
+        csv.writer(f).writerows(zip(*rows))
     print("=" * 75)
     print(f"Benchmark results saved to: {args.output}")
 

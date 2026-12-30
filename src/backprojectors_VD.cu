@@ -16,7 +16,7 @@
 #include <stdlib.h>
 
 #include "../include/backprojectors_VD.cuh"
-#include "../include/cuda_utils.h"
+#include "../include/cuda_utils.cuh"
 
 // __global__ void curvedConeBeamWeightedHelicalBackprojectorKernel_VD(
 //     cudaTextureObject_t g, const int4 N_g, const float4 T_g, const float4 startVals_g, float* __restrict__ f,
@@ -222,61 +222,34 @@
 //     f[idx] += val * scalar;
 // }
 
-__device__ __forceinline__ void clear_slices(float* f_ptr, uint64 stride) {
-#pragma unroll
-    for (int k_offset = 0; k_offset < NUM_SLICES_PER_THREAD; k_offset++) {
-        *f_ptr = 0.0f;
-        f_ptr += stride;
-    }
-}
-
-__device__ __forceinline__ void store_slices(float* f_ptr, uint64 stride, const float vals[NUM_SLICES_PER_THREAD],
-                                             float scale, bool accum) {
-    if (accum) {
-#pragma unroll
-        for (int k_offset = 0; k_offset < NUM_SLICES_PER_THREAD; k_offset++) {
-            *f_ptr += vals[k_offset] * scale;
-            f_ptr += stride;
-        }
-    } else {
-#pragma unroll
-        for (int k_offset = 0; k_offset < NUM_SLICES_PER_THREAD; k_offset++) {
-            *f_ptr = vals[k_offset] * scale;
-            f_ptr += stride;
-        }
-    }
-}
-
 /**
  * CBCT backprojection kernel
  * Shapes:
  * - g: [N_g.x, N_g.y, N_g.z] View x Detector Row x Detector Column
- * - f: [N_f.x, N_f.y, N_f.z] Volume x x Volume y x Volume z
+ * - f: [N_f.z, N_f.y, N_f.x] Volume z x Volume y x Volume x
  * - T: Detector Pixel or Recon. Voxel Interval (isocenter scaled)
  * - R: Source to Isocenter Distance
- * - D: Source to Detector Distance
  * - tau: Detector axis offset Distance
- * - tiltAngle: Tilt angle in radians
  * - rFOVsq: Radius of the field of view squared
  **/
-template <bool isCurved>
-__global__ void coneBeamBackprojectorKernel_VD(cudaTextureObject_t g, const int4 N_g, const float4 T_g,
+template <bool isCurved, bool doExtrapolation>
+__global__ void coneBeamBackprojectorKernel_VD(const float* __restrict__ g, const int4 N_g, const float4 T_g,
                                                const float4 startVals_g, float* __restrict__ f, const int4 N_f,
-                                               const float4 T_f, const float4 startVals_f, const float R, const float D,
+                                               const float4 T_f, const float4 startVals_f, const float R,
                                                const float tau, const float rFOVsq,
-                                               const float2* __restrict__ phis_trig, bool accum) {
+                                               const float2* __restrict__ phis_trig) {
     const int i = threadIdx.x + blockIdx.x * blockDim.x;
     const int j = threadIdx.y + blockIdx.y * blockDim.y;
-    const int k = (threadIdx.z + blockIdx.z * blockDim.z) * NUM_SLICES_PER_THREAD;
+    const int k = (threadIdx.z + blockIdx.z * blockDim.z) * NUM_S;
     if (i >= N_f.x || j >= N_f.y || k >= N_f.z) return;
 
-    const uint64 stride = uint64(N_f.y) * N_f.x;
-    uint64 idx = uint64(k) * stride + uint64(j) * N_f.x + i;
+    const uint64 slice_stride = uint64(N_f.y) * N_f.x;
+    uint64 idx = uint64(k) * slice_stride + uint64(j) * N_f.x + i;
 
     const float x = i * T_f.x + startVals_f.x;
     const float y = j * T_f.y + startVals_f.y;
     if (x * x + y * y > rFOVsq) {
-        clear_slices(f + idx, stride);
+        clear_slices(f + idx, slice_stride);
         return;
     }
     const float z = k * T_f.z + startVals_f.z;
@@ -284,184 +257,324 @@ __global__ void coneBeamBackprojectorKernel_VD(cudaTextureObject_t g, const int4
     const float v0_over_Tv = __fdividef(startVals_g.y, T_g.y);
     const float Tz_over_Tv = __fdividef(T_f.z, T_g.y);
     const float v_phi_x_start_num = __fdividef(z, T_g.y);
-    const float Tu_inv = __fdividef(1.0f, T_g.z);
-    float vals[NUM_SLICES_PER_THREAD] = {0.0f};
+    const float one_over_Tu = __fdividef(1.0f, T_g.z);
+    const float u0_over_Tu = startVals_g.z * one_over_Tu;
+    const uint64 view_stride = uint64(N_g.y) * uint64(N_g.z);
+    float vals[NUM_S] = {0.0f};
 
-#pragma unroll 4
+#pragma unroll 1
     for (int l = 0; l < N_g.x; l++) {
         const float sin_phi = phis_trig[l].x;
         const float cos_phi = phis_trig[l].y;
 
-        const float R_minus_x_dot_theta_inv = __fdividef(1.0f, R - x * cos_phi - y * sin_phi);
-        const float u_val = (cos_phi * y - sin_phi * x + tau) * R_minus_x_dot_theta_inv;
+        const float R_minus_x_dot_theta_inv = __fdividef(1.0f, R - x * cos_phi - y * sin_phi);  // 1 / depth from source
+        const float u_val = (cos_phi * y - sin_phi * x + tau) * R_minus_x_dot_theta_inv;        // tan(gamma)
 
-        float v_denom_inv, u_arg;
+        float v_denom_inv, u_ind;  // 1 / source-to-voxel dist for v projection, detector col index
         if constexpr (isCurved) {
             const float dx = fabsf(R * cos_phi + tau * sin_phi - x);
             const float dy = fabsf(R * sin_phi - tau * cos_phi - y);
-            v_denom_inv = rsqrtf(dx * dx + dy * dy);
-            u_arg = (atanf(u_val) - startVals_g.z) * Tu_inv + 0.5f;
+            v_denom_inv = rsqrtf(dx * dx + dy * dy);  // 1 / Euclidean distance
+            u_ind = atanf(u_val) * one_over_Tu - u0_over_Tu;
         } else {
-            v_denom_inv = R_minus_x_dot_theta_inv;
-            u_arg = (u_val - startVals_g.z) * Tu_inv + 0.5f;
+            v_denom_inv = R_minus_x_dot_theta_inv;  // same depth for flat detector
+            u_ind = u_val * one_over_Tu - u0_over_Tu;
         }
+
         const float backprojectionWeight = v_denom_inv * v_denom_inv;
         const float v_phi_x_step_A = Tz_over_Tv * v_denom_inv;
-        const float v_phi_x_first = v_phi_x_start_num * v_denom_inv - v0_over_Tv + 0.5f;
+        const float v_phi_x_first = v_phi_x_start_num * v_denom_inv - v0_over_Tv;
+        const float v_last = v_phi_x_first + float(NUM_S - 1) * v_phi_x_step_A;
+        const float* view_ptr = g + uint64(l) * view_stride;
+
+        if constexpr (doExtrapolation) {
+            const float uc = fminf(fmaxf(u_ind, 0.0f), float(N_g.z - 1));
+            const int cu = min(int(uc), max(0, N_g.z - 2));
+            const int c1_off = (N_g.z > 1) ? 1 : 0;
+            const int r1_off = (N_g.y > 1) ? N_g.z : 0;
+            const float au = uc - float(cu);
+            const bool below = (v_last <= 0.0f);
+            const bool above = (v_phi_x_first >= float(N_g.y - 1));
+            if (below || above) {
+                const float* rp = view_ptr + ((below ? 0 : N_g.y - 1) * N_g.z + cu);
+                const float a0 = __ldg(rp);
+                const float a1 = __ldg(rp + c1_off);
+                const float val = fmaf(au, a1 - a0, a0) * backprojectionWeight;
 #pragma unroll
-        for (int k_offset = 0; k_offset < NUM_SLICES_PER_THREAD; k_offset++) {
-            vals[k_offset] +=
-                tex2DLayered<float>(g, u_arg, v_phi_x_first + k_offset * v_phi_x_step_A, l) * backprojectionWeight;
+                for (int k_offset = 0; k_offset < NUM_S; k_offset++) vals[k_offset] += val;
+                continue;
+            }
+#pragma unroll
+            for (int k_offset = 0; k_offset < NUM_S; k_offset++) {
+                const float vc = fminf(fmaxf(v_phi_x_first + k_offset * v_phi_x_step_A, 0.0f), float(N_g.y - 1));
+                const int r0 = min(int(vc), max(0, N_g.y - 2));  // starting detector row index
+                const float av = vc - float(r0);
+                const float* rp = view_ptr + (r0 * N_g.z + cu);  // clamped row pointer
+                const float v00 = __ldg(rp);
+                const float v01 = __ldg(rp + c1_off);
+                const float v10 = __ldg(rp + r1_off);
+                const float v11 = __ldg(rp + r1_off + c1_off);
+                const float top = fmaf(au, v01 - v00, v00);
+                const float bot = fmaf(au, v11 - v10, v10);
+                vals[k_offset] = fmaf(fmaf(av, bot - top, top), backprojectionWeight, vals[k_offset]);
+            }
+        } else {
+            if (v_last <= -1.0f || v_phi_x_first >= float(N_g.y)) continue;
+            // pre-clamped column indices + zeroed out-of-bounds weights keep the 2x2 load branchless
+            const int idx0 = int(floorf(u_ind));
+            const float au = u_ind - float(idx0);
+            const int c0 = min(max(idx0, 0), N_g.z - 1);
+            const int c1 = min(max(idx0 + 1, 0), N_g.z - 1);
+            const float wc0 = (idx0 >= 0 && idx0 < N_g.z) ? (1.0f - au) : 0.0f;
+            const float wc1 = (idx0 + 1 >= 0 && idx0 + 1 < N_g.z) ? au : 0.0f;
+#pragma unroll
+            for (int k_offset = 0; k_offset < NUM_S; k_offset++) {
+                const float v_ind = v_phi_x_first + k_offset * v_phi_x_step_A;
+                const int r0 = int(floorf(v_ind));  // starting detector row index
+                const float av = v_ind - float(r0);
+                const float wr0 = ((r0 >= 0 && r0 < N_g.y) ? (1.0f - av) : 0.0f) * backprojectionWeight;
+                const float wr1 = ((r0 + 1 >= 0 && r0 + 1 < N_g.y) ? av : 0.0f) * backprojectionWeight;
+                // rp*: clamped row pointers
+                const float* rp0 = view_ptr + min(max(r0, 0), N_g.y - 1) * N_g.z;
+                const float* rp1 = view_ptr + min(max(r0 + 1, 0), N_g.y - 1) * N_g.z;
+                const float top = fmaf(wc0, __ldg(rp0 + c0), wc1 * __ldg(rp0 + c1));
+                const float bot = fmaf(wc0, __ldg(rp1 + c0), wc1 * __ldg(rp1 + c1));
+                vals[k_offset] = fmaf(wr0, top, fmaf(wr1, bot, vals[k_offset]));
+            }
         }
     }
-    const float scalar = T_f.x * T_f.y * T_f.z / (T_g.y * T_g.z);  // "R" has already been calibrated in FBPScaler
-    store_slices(f + idx, stride, vals, scalar, accum);
+    const float scalar = T_f.x * T_f.y * T_f.z / (T_g.y * T_g.z);  // "R" has already been calibrated in FBPscalar
+    store_slices(f + idx, slice_stride, vals, scalar);
 }
 
 /**
  * FBCT backprojection kernel
  * Shapes:
  * - g: [N_g.x, N_g.y, N_g.z] View x Detector Row x Detector Column
- * - f: [N_f.x, N_f.y, N_f.z] Volume x x Volume y x Volume z
+ * - f: [N_f.z, N_f.y, N_f.x] Volume z x Volume y x Volume x
  * - T: Detector Pixel or Recon. Voxel Interval (isocenter scaled)
  * - R: Source to Isocenter Distance
- * - D: Source to Detector Distance
  * - tau: Detector axis offset Distance
  * - rFOVsq: Radius of the field of view squared
  **/
-template <bool isCurved, bool doWeight>
-__global__ void fanBeamBackprojectorKernel_VD(cudaTextureObject_t g, int4 N_g, float4 T_g, float4 startVals_g,
-                                              float* __restrict__ f, int4 N_f, float4 T_f, float4 startVals_f, float R,
-                                              float D, float tau, const float rFOVsq,
-                                              const float2* __restrict__ phis_trig, bool accum) {
+template <bool isCurved, bool doWeight, bool doExtrapolation>
+__global__ void fanBeamBackprojectorKernel_VD(const float* __restrict__ g, const int4 N_g, const float4 T_g,
+                                              const float4 startVals_g, float* __restrict__ f, const int4 N_f,
+                                              const float4 T_f, const float4 startVals_f, const float R,
+                                              const float tau, const float rFOVsq,
+                                              const float2* __restrict__ phis_trig) {
     const int i = threadIdx.x + blockIdx.x * blockDim.x;
     const int j = threadIdx.y + blockIdx.y * blockDim.y;
-    const int k = (threadIdx.z + blockIdx.z * blockDim.z) * NUM_SLICES_PER_THREAD;
+    const int k = (threadIdx.z + blockIdx.z * blockDim.z) * NUM_S;
     if (i >= N_f.x || j >= N_f.y || k >= N_f.z) return;
 
-    const uint64 stride = uint64(N_f.y) * N_f.x;
-    uint64 idx = uint64(k) * stride + uint64(j) * N_f.x + i;
+    const uint64 slice_stride = uint64(N_f.y) * N_f.x;
+    uint64 idx = uint64(k) * slice_stride + uint64(j) * N_f.x + i;
 
     const float x = i * T_f.x + startVals_f.x;
     const float y = j * T_f.y + startVals_f.y;
     if (x * x + y * y > rFOVsq) {
-        clear_slices(f + idx, stride);
+        clear_slices(f + idx, slice_stride);
         return;
     }
-    float vals[NUM_SLICES_PER_THREAD] = {0.0f};
-    const float iv = float(k) + 0.5f;              // v coordinate in detector pixels
-    const float Tu_inv = __fdividef(1.0f, T_g.z);  // 1/u pixel size (normalized to sdd)
-    const float u_shift = -startVals_g.z * Tu_inv + 0.5f;
+    float vals[NUM_S] = {0.0f};
+    const float one_over_Tu = __fdividef(1.0f, T_g.z);  // 1 / T_g.z (pixel width or angular step)
+    const float u0_over_Tu = startVals_g.z * one_over_Tu;
+    const uint64 view_stride = uint64(N_g.y) * uint64(N_g.z);
+    const uint64 row_off = uint64(k) * uint64(N_g.z);
 
-#pragma unroll 4
-    for (int l = 0; l < N_g.x; l++) {  // loop over view angle
-        const float sin_phi = phis_trig[l].x;
-        const float cos_phi = phis_trig[l].y;
+    if (k + NUM_S <= N_g.y) {
+#pragma unroll 2
+        for (int l = 0; l < N_g.x; l++) {
+            const float sin_phi = phis_trig[l].x;
+            const float cos_phi = phis_trig[l].y;
 
-        const float R_minus_x_dot_theta_inv = __fdividef(1.0f, R - x * cos_phi - y * sin_phi);
-        const float u_val = (cos_phi * y - sin_phi * x + tau) * R_minus_x_dot_theta_inv;
+            const float R_minus_x_dot_theta_inv =
+                __fdividef(1.0f, R - x * cos_phi - y * sin_phi);                              // 1 / depth from source
+            const float u_val = (cos_phi * y - sin_phi * x + tau) * R_minus_x_dot_theta_inv;  // tan(gamma)
 
-        float dist_inv, u_arg;
-        if constexpr (isCurved) {
-            const float dx = fabsf(R * cos_phi + tau * sin_phi - x);
-            const float dy = fabsf(R * sin_phi - tau * cos_phi - y);
-            dist_inv = rsqrtf(dx * dx + dy * dy);
-            u_arg = (atanf(u_val) - startVals_g.z) * Tu_inv + 0.5f;
-        } else {
-            dist_inv = R_minus_x_dot_theta_inv;
-            u_arg = u_val * Tu_inv + u_shift;
-        }
-        const float backprojectionWeight = doWeight ? (dist_inv * dist_inv) : dist_inv;
+            float dist_inv, u_ind;
+            if constexpr (isCurved) {
+                const float dx = fabsf(R * cos_phi + tau * sin_phi - x);
+                const float dy = fabsf(R * sin_phi - tau * cos_phi - y);
+                dist_inv = rsqrtf(dx * dx + dy * dy);  // 1 / Euclidean distance
+                u_ind = atanf(u_val) * one_over_Tu - u0_over_Tu;
+            } else {
+                dist_inv = R_minus_x_dot_theta_inv;  // same depth for flat detector
+                u_ind = u_val * one_over_Tu - u0_over_Tu;
+            }
+            const int idx0 = int(floorf(u_ind));
+            const float alpha = u_ind - float(idx0);
+            // pre-clamped column indices (when doExtrapolation)
+            const int c0 = doExtrapolation ? min(max(idx0, 0), N_g.z - 1) : idx0;
+            const int c1 = doExtrapolation ? min(max(idx0 + 1, 0), N_g.z - 1) : (idx0 + 1);
+            const bool valid_c0 = doExtrapolation || (idx0 >= 0 && idx0 < N_g.z);
+            const bool valid_c1 = doExtrapolation || (idx0 + 1 >= 0 && idx0 + 1 < N_g.z);
+            const float backprojectionWeight = doWeight ? (dist_inv * dist_inv) : dist_inv;
+            const float* base = g + uint64(l) * view_stride + row_off;
 #pragma unroll
-        for (int k_offset = 0; k_offset < NUM_SLICES_PER_THREAD; k_offset++)
-            vals[k_offset] += tex2DLayered<float>(g, u_arg, iv + float(k_offset), l) * backprojectionWeight;
+            for (int k_offset = 0; k_offset < NUM_S; k_offset++) {
+                const float* rp = base + uint64(k_offset) * uint64(N_g.z);
+                vals[k_offset] = fmaf(load_g_2tap_pre<doExtrapolation>(rp, c0, c1, valid_c0, valid_c1, alpha),
+                                      backprojectionWeight, vals[k_offset]);
+            }
+        }
+    } else {
+        const int z_end = doExtrapolation ? NUM_S : (N_g.y - k);
+        for (int l = 0; l < N_g.x; l++) {
+            const float sin_phi = phis_trig[l].x;
+            const float cos_phi = phis_trig[l].y;
+
+            const float R_minus_x_dot_theta_inv =
+                __fdividef(1.0f, R - x * cos_phi - y * sin_phi);                              // 1 / depth from source
+            const float u_val = (cos_phi * y - sin_phi * x + tau) * R_minus_x_dot_theta_inv;  // tan(gamma)
+
+            float dist_inv, u_ind;
+            if constexpr (isCurved) {
+                const float dx = fabsf(R * cos_phi + tau * sin_phi - x);
+                const float dy = fabsf(R * sin_phi - tau * cos_phi - y);
+                dist_inv = rsqrtf(dx * dx + dy * dy);  // 1 / Euclidean distance
+                u_ind = atanf(u_val) * one_over_Tu - u0_over_Tu;
+            } else {
+                dist_inv = R_minus_x_dot_theta_inv;  // same depth for flat detector
+                u_ind = u_val * one_over_Tu - u0_over_Tu;
+            }
+            const int idx0 = int(floorf(u_ind));
+            const float alpha = u_ind - float(idx0);
+            // pre-clamped column indices (when doExtrapolation)
+            const int c0 = doExtrapolation ? min(max(idx0, 0), N_g.z - 1) : idx0;
+            const int c1 = doExtrapolation ? min(max(idx0 + 1, 0), N_g.z - 1) : (idx0 + 1);
+            const bool valid_c0 = doExtrapolation || (idx0 >= 0 && idx0 < N_g.z);
+            const bool valid_c1 = doExtrapolation || (idx0 + 1 >= 0 && idx0 + 1 < N_g.z);
+            const float backprojectionWeight = doWeight ? (dist_inv * dist_inv) : dist_inv;
+            const float* view_ptr = g + uint64(l) * view_stride;
+
+            for (int k_offset = 0; k_offset < z_end; k_offset++) {
+                const int r = doExtrapolation ? min(k + k_offset, N_g.y - 1) : (k + k_offset);
+                const float* rp = view_ptr + uint64(r) * uint64(N_g.z);
+                vals[k_offset] = fmaf(load_g_2tap_pre<doExtrapolation>(rp, c0, c1, valid_c0, valid_c1, alpha),
+                                      backprojectionWeight, vals[k_offset]);
+            }
+        }
     }
-    const float scalar = doWeight ? (R * T_f.x * T_f.y * Tu_inv) : (T_f.x * T_f.y * Tu_inv);
-    store_slices(f + idx, stride, vals, scalar, accum);
+    const float scalar = doWeight ? (R * T_f.x * T_f.y * one_over_Tu) : (T_f.x * T_f.y * one_over_Tu);
+    store_slices(f + idx, slice_stride, vals, scalar);
 }
 
 /**
  * PBCT backprojection kernel
  * Shapes:
  * - g: [N_g.x, N_g.y, N_g.z] View x Detector Row x Detector Column
- * - f: [N_f.x, N_f.y, N_f.z] Volume x x Volume y x Volume z
+ * - f: [N_f.z, N_f.y, N_f.x] Volume z x Volume y x Volume x
  * - T: Detector Pixel or Recon. Voxel Interval (isocenter scaled)
  * - rFOVsq: Radius of the field of view squared
  **/
-__global__ void parallelBeamBackprojectorKernel_VD(cudaTextureObject_t g, int4 N_g, float4 T_g, float4 startVals_g,
-                                                   float* __restrict__ f, int4 N_f, float4 T_f, float4 startVals_f,
-                                                   const float rFOVsq, const float2* __restrict__ phis_trig,
-                                                   bool accum) {
+template <bool doExtrapolation>
+__global__ void parallelBeamBackprojectorKernel_VD(const float* __restrict__ g, const int4 N_g, const float4 T_g,
+                                                   const float4 startVals_g, float* __restrict__ f, const int4 N_f,
+                                                   const float4 T_f, const float4 startVals_f, const float rFOVsq,
+                                                   const float2* __restrict__ phis_trig) {
     const int i = threadIdx.x + blockIdx.x * blockDim.x;
     const int j = threadIdx.y + blockIdx.y * blockDim.y;
-    const int k = (threadIdx.z + blockIdx.z * blockDim.z) * NUM_SLICES_PER_THREAD;
+    const int k = (threadIdx.z + blockIdx.z * blockDim.z) * NUM_S;
     if (i >= N_f.x || j >= N_f.y || k >= N_f.z) return;
 
-    const uint64 stride = uint64(N_f.y) * N_f.x;
-    uint64 idx = uint64(k) * stride + uint64(j) * N_f.x + i;
+    const uint64 slice_stride = uint64(N_f.y) * N_f.x;
+    uint64 idx = uint64(k) * slice_stride + uint64(j) * N_f.x + i;
 
     const float x = i * T_f.x + startVals_f.x;
     const float y = j * T_f.y + startVals_f.y;
     if (x * x + y * y > rFOVsq) {
-        clear_slices(f + idx, stride);
+        clear_slices(f + idx, slice_stride);
         return;
     }
-    const float Tu_inv = __fdividef(1.0f, T_g.z);
-    const float s_shift = -startVals_g.z * Tu_inv + 0.5f;
+    const float one_over_Tu = __fdividef(1.0f, T_g.z);
+    const float u0_over_Tu = startVals_g.z * one_over_Tu;
+    const uint64 view_stride = uint64(N_g.y) * uint64(N_g.z);
+    const uint64 row_off = uint64(k) * uint64(N_g.z);
 
-    float vals[NUM_SLICES_PER_THREAD] = {0.0f};
-    const float iv = float(k) + 0.5f;
+    float vals[NUM_S] = {0.0f};
 
-#pragma unroll 4
-    for (int l = 0; l < N_g.x; l++) {
-        const float sin_phi = phis_trig[l].x;
-        const float cos_phi = phis_trig[l].y;
-
-        const float u_arg = (cos_phi * y - sin_phi * x) * Tu_inv + s_shift;
+    if (k + NUM_S <= N_g.y) {
+#pragma unroll 2
+        for (int l = 0; l < N_g.x; l++) {
+            const float sin_phi = phis_trig[l].x;
+            const float cos_phi = phis_trig[l].y;
+            const float u_ind = (cos_phi * y - sin_phi * x) * one_over_Tu - u0_over_Tu;
+            const int idx0 = int(floorf(u_ind));
+            const float alpha = u_ind - float(idx0);
+            // pre-clamped column indices (when doExtrapolation)
+            const int c0 = doExtrapolation ? min(max(idx0, 0), N_g.z - 1) : idx0;
+            const int c1 = doExtrapolation ? min(max(idx0 + 1, 0), N_g.z - 1) : (idx0 + 1);
+            const bool valid_c0 = doExtrapolation || (idx0 >= 0 && idx0 < N_g.z);
+            const bool valid_c1 = doExtrapolation || (idx0 + 1 >= 0 && idx0 + 1 < N_g.z);
+            const float* base = g + uint64(l) * view_stride + row_off;
 
 #pragma unroll
-        for (int k_offset = 0; k_offset < NUM_SLICES_PER_THREAD; k_offset++)
-            vals[k_offset] += tex2DLayered<float>(g, u_arg, iv + float(k_offset), l);
+            for (int k_offset = 0; k_offset < NUM_S; k_offset++) {
+                const float* rp = base + uint64(k_offset) * uint64(N_g.z);
+                vals[k_offset] += load_g_2tap_pre<doExtrapolation>(rp, c0, c1, valid_c0, valid_c1, alpha);
+            }
+        }
+    } else {
+        const int z_end = doExtrapolation ? NUM_S : (N_g.y - k);
+        for (int l = 0; l < N_g.x; l++) {
+            const float sin_phi = phis_trig[l].x;
+            const float cos_phi = phis_trig[l].y;
+            const float u_ind = (cos_phi * y - sin_phi * x) * one_over_Tu - u0_over_Tu;
+            const int idx0 = int(floorf(u_ind));
+            const float alpha = u_ind - float(idx0);
+            // pre-clamped column indices (when doExtrapolation)
+            const int c0 = doExtrapolation ? min(max(idx0, 0), N_g.z - 1) : idx0;
+            const int c1 = doExtrapolation ? min(max(idx0 + 1, 0), N_g.z - 1) : (idx0 + 1);
+            const bool valid_c0 = doExtrapolation || (idx0 >= 0 && idx0 < N_g.z);
+            const bool valid_c1 = doExtrapolation || (idx0 + 1 >= 0 && idx0 + 1 < N_g.z);
+            const float* view_ptr = g + uint64(l) * view_stride;
+
+            for (int k_offset = 0; k_offset < z_end; k_offset++) {
+                const int r = doExtrapolation ? min(k + k_offset, N_g.y - 1) : (k + k_offset);
+                const float* rp = view_ptr + uint64(r) * uint64(N_g.z);
+                vals[k_offset] += load_g_2tap_pre<doExtrapolation>(rp, c0, c1, valid_c0, valid_c1, alpha);
+            }
+        }
     }
 
-    const float scalar = T_f.x * T_f.y * Tu_inv;
-    store_slices(f + idx, stride, vals, scalar, accum);
+    const float scalar = T_f.x * T_f.y * one_over_Tu;
+    store_slices(f + idx, slice_stride, vals, scalar);
 }
 
-bool launchBackproject_VD(cudaTextureObject_t g_txt, const int4& N_g_chunk, const float4& T_g, const float4& startVal_g,
-                          float* f, const int4& N_f, const float4& T_f, const float4& startVal_f,
-                          const parameters* params, float rFOVsq, const float2* dev_phis_trig, bool doWeight,
-                          bool accum) {
-    int4 N_f_mod = make_int4(N_f.x, N_f.y, int(ceil(float(N_f.z) / float(NUM_SLICES_PER_THREAD))), N_f.w);
-    dim3 dimBlock_slab = setBlockSize(N_f_mod);
-    dim3 dimGrid_slab = setGridSize(N_f_mod, dimBlock_slab);
-
+bool launchBackproject_VD(const float* g, const int4& N_g, const float4& T_g, const float4& startVals_g, float* f,
+                          const int4& N_f, const float4& T_f, const float4& startVals_f, const parameters* params,
+                          float rFOVsq, const float2* dev_phis_trig, bool doWeight) {
     // Helical Geometry is not supported currently
-    if (params->helicalPitch != 0.0 && (params->geometry == parameters::CONE)) {
+    if (params->helicalPitch != 0.0 && params->geometry == parameters::CONE) {
         printf("Helical Geometry is not supported currently\n");
         return false;
-    } else if (params->geometry == parameters::PARALLEL) {
-        parallelBeamBackprojectorKernel_VD<<<dimGrid_slab, dimBlock_slab>>>(
-            g_txt, N_g_chunk, T_g, startVal_g, f, N_f, T_f, startVal_f, rFOVsq, dev_phis_trig, accum);
+    }
+
+    int4 N_f_mod = make_int4(N_f.x, N_f.y, int(ceil(float(N_f.z) / float(NUM_S))), N_f.w);
+    const dim3 dimBlock(16, 16, 1);
+    dim3 dimGrid = setGridSize(N_f_mod, dimBlock);
+    const bool doExtrapolation = params->doExtrapolation;
+    const bool isCurved = (params->detectorType != parameters::FLAT);
+
+    if (params->geometry == parameters::PARALLEL) {
+        if (doExtrapolation)
+            parallelBeamBackprojectorKernel_VD<true>
+                <<<dimGrid, dimBlock>>>(g, N_g, T_g, startVals_g, f, N_f, T_f, startVals_f, rFOVsq, dev_phis_trig);
+        else
+            parallelBeamBackprojectorKernel_VD<false>
+                <<<dimGrid, dimBlock>>>(g, N_g, T_g, startVals_g, f, N_f, T_f, startVals_f, rFOVsq, dev_phis_trig);
     } else if (params->geometry == parameters::FAN) {
-        const bool isCurved = (params->detectorType != parameters::FLAT);
-        if (isCurved && doWeight)
-            fanBeamBackprojectorKernel_VD<true, true><<<dimGrid_slab, dimBlock_slab>>>(g_txt, N_g_chunk, T_g, startVal_g, f, N_f, T_f, startVal_f, params->sod, params->sdd, params->tau, rFOVsq, dev_phis_trig, accum);
-        else if (isCurved)
-            fanBeamBackprojectorKernel_VD<true, false><<<dimGrid_slab, dimBlock_slab>>>(g_txt, N_g_chunk, T_g, startVal_g, f, N_f, T_f, startVal_f, params->sod, params->sdd, params->tau, rFOVsq, dev_phis_trig, accum);
-        else if (doWeight)
-            fanBeamBackprojectorKernel_VD<false, true><<<dimGrid_slab, dimBlock_slab>>>(g_txt, N_g_chunk, T_g, startVal_g, f, N_f, T_f, startVal_f, params->sod, params->sdd, params->tau, rFOVsq, dev_phis_trig, accum);
-        else
-            fanBeamBackprojectorKernel_VD<false, false><<<dimGrid_slab, dimBlock_slab>>>(g_txt, N_g_chunk, T_g, startVal_g, f, N_f, T_f, startVal_f, params->sod, params->sdd, params->tau, rFOVsq, dev_phis_trig, accum);
+        dispatch_bool3(isCurved, doWeight, doExtrapolation, [&](auto c, auto w, auto e) {
+            fanBeamBackprojectorKernel_VD<c.value, w.value, e.value><<<dimGrid, dimBlock>>>(
+                g, N_g, T_g, startVals_g, f, N_f, T_f, startVals_f, params->sod, params->tau, rFOVsq, dev_phis_trig);
+        });
     } else if (params->geometry == parameters::CONE) {
-        if (params->detectorType == parameters::FLAT)
-            coneBeamBackprojectorKernel_VD<false>
-                <<<dimGrid_slab, dimBlock_slab>>>(g_txt, N_g_chunk, T_g, startVal_g, f, N_f, T_f, startVal_f,
-                                                  params->sod, params->sdd, params->tau, rFOVsq, dev_phis_trig, accum);
-        else
-            coneBeamBackprojectorKernel_VD<true>
-                <<<dimGrid_slab, dimBlock_slab>>>(g_txt, N_g_chunk, T_g, startVal_g, f, N_f, T_f, startVal_f,
-                                                  params->sod, params->sdd, params->tau, rFOVsq, dev_phis_trig, accum);
+        dispatch_bool3(isCurved, doExtrapolation, false, [&](auto c, auto e, auto) {
+            coneBeamBackprojectorKernel_VD<c.value, e.value><<<dimGrid, dimBlock>>>(
+                g, N_g, T_g, startVals_g, f, N_f, T_f, startVals_f, params->sod, params->tau, rFOVsq, dev_phis_trig);
+        });
     } else {
         return false;
     }
